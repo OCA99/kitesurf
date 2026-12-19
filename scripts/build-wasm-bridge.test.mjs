@@ -79,6 +79,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_get_id_direct",
     "__ks_v8_get_id_lease",
     "__ks_v8_probe_fn_plan",
+    "__ks_v8_revalidate_slot",
     "__ks_v8_index_snapshot",
     "__ks_v8_index_flush",
     "__ks_v8_ta_writeback",
@@ -141,6 +142,7 @@ function loadBridgePreamble(options = {}) {
     "__ksOurV8",
     "__ksV8BoaCache",
     "__ksV8FnHandles",
+    "__ksV8FnPlanId",
     "__ksV8ProtoObjs",
     "__ksV8MirrorSlots",
     "__ksBridgeTrapGet",
@@ -7474,4 +7476,177 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   } finally {
     if (originalDesc) Reflect.defineProperty(globalThis, "Proxy", originalDesc);
   }
+});
+
+function writeRevalidateBuf(state, binds, props) {
+  const base = state.planOffset >>> 2;
+  const mem = state.memory;
+  for (let i = 0; i < 24; i++) mem[base + i] = 0;
+  mem[base] = binds.length;
+  mem[base + 1] = props.length;
+  for (let i = 0; i < binds.length; i++) {
+    const b = base + 2 + i * 3;
+    mem[b] = binds[i][0] >>> 0;
+    mem[b + 1] = binds[i][1] >>> 0;
+    mem[b + 2] = binds[i][2] >>> 0;
+  }
+  for (let j = 0; j < props.length; j++) mem[base + 14 + j] = props[j] >>> 0;
+  return base;
+}
+
+test("v8 revalidate slot validates methods/getters/setters and packs primitive own data props", () => {
+  const { env, state } = loadPlanEnv();
+  const fnStep = function step(a) { return a; };
+  const fnGet = function getNext() { return 1; };
+  const fnSet = function setNext(v) {};
+  const fnInc = function inc() {};
+  const fnCombine = function combine() {};
+  env.__ksV8FnPlanId.set(fnStep, 3);
+  env.__ksV8FnPlanId.set(fnGet, 4);
+  env.__ksV8FnPlanId.set(fnSet, 5);
+  env.__ksV8FnPlanId.set(fnInc, 6);
+  env.__ksV8FnPlanId.set(fnCombine, 7);
+  const proto = {};
+  Object.defineProperty(proto, "next", {
+    configurable: true,
+    enumerable: false,
+    get: fnGet,
+    set: fnSet,
+  });
+  const obj = Object.create(proto);
+  obj.step = fnStep;
+  obj.inc = fnInc;
+  obj.combine = fnCombine;
+  obj.count = 42;
+  obj.flag = true;
+  env.__ks_v8_mirror_set(7, obj);
+  env.__ks_v8_key_set(1, "step");
+  env.__ks_v8_key_set(2, "next");
+  env.__ks_v8_key_set(3, "inc");
+  env.__ks_v8_key_set(4, "combine");
+  env.__ks_v8_key_set(5, "count");
+  env.__ks_v8_key_set(6, "flag");
+  const base = writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 3],
+      [2, 1, 4],
+      [2, 2, 5],
+      [4, 0, 7],
+    ],
+    [5, 6],
+  );
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0x3f);
+  assert.equal(state.memory[base + 172], 1);
+  assert.equal(state.memory[base + 16], (7 << 8) | 4);
+  const f64 = new Float64Array(1);
+  const u32 = new Uint32Array(f64.buffer);
+  f64[0] = 42;
+  assert.equal(state.memory[base + 17], u32[0]);
+  assert.equal(state.memory[base + 18], u32[1]);
+  assert.equal(state.memory[base + 20], (7 << 8) | 3);
+  assert.equal(state.memory[base + 21], 0);
+  assert.equal(state.memory[base + 22], 0);
+
+  obj.step = function replacement() {};
+  Object.defineProperty(proto, "next", { configurable: true, get: fnGet, set: undefined });
+  obj.combine = 123;
+  assert.equal(
+    env.__ks_v8_revalidate_slot(7),
+    (1 << 1) | (1 << 4) | (1 << 5),
+  );
+  Object.defineProperty(proto, "next", {
+    configurable: true,
+    writable: true,
+    value: 5,
+  });
+  assert.equal(
+    env.__ks_v8_revalidate_slot(7),
+    (1 << 4) | (1 << 5),
+  );
+  const origSliceDesc = Object.getOwnPropertyDescriptor(String.prototype, "slice");
+  try {
+    String.prototype.slice = function slice() { return ""; };
+    env.__ks_v8_revalidate_slot(7);
+    assert.equal(state.memory[base + 172], 0);
+  } finally {
+    Object.defineProperty(String.prototype, "slice", origSliceDesc);
+  }
+});
+
+test("v8 revalidate slot rejects proxies and proxy prototypes without traps", () => {
+  const { env, state } = loadPlanEnv();
+  const fn = function method() {};
+  env.__ksV8FnPlanId.set(fn, 9);
+  env.__ks_v8_key_set(1, "method");
+  env.__ks_v8_key_set(2, "other");
+  let traps = 0;
+  const handler = {
+    get(t, k, r) {
+      traps += 1;
+      return Reflect.get(t, k, r);
+    },
+    getOwnPropertyDescriptor(t, k) {
+      traps += 1;
+      return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+    getPrototypeOf(t) {
+      traps += 1;
+      return Reflect.getPrototypeOf(t);
+    },
+  };
+  const proxy = new env.__ksProxyWrapper({ method: fn }, handler);
+  env.__ks_v8_mirror_set(8, proxy);
+  writeRevalidateBuf(state, [[1, 0, 9], [1, 0, 9]], []);
+  assert.equal(env.__ks_v8_revalidate_slot(8), 0);
+  assert.equal(traps, 0);
+  const child = Object.create(proxy);
+  child.other = fn;
+  env.__ks_v8_mirror_set(9, child);
+  writeRevalidateBuf(state, [[2, 0, 9], [2, 0, 9]], []);
+  assert.equal(env.__ks_v8_revalidate_slot(9), 0);
+  assert.equal(traps, 0);
+});
+
+test("v8 revalidate slot skips accessor, inherited and non-primitive props without getters", () => {
+  const { env, state } = loadPlanEnv();
+  let getterCalls = 0;
+  const proto = { inherited: 7 };
+  const obj = Object.create(proto);
+  const method = function method() {};
+  env.__ksV8FnPlanId.set(method, 2);
+  obj.first = method;
+  obj.second = method;
+  Object.defineProperty(obj, "acc", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 5;
+    },
+  });
+  obj.objVal = { x: 1 };
+  obj.num = 42;
+  env.__ks_v8_mirror_set(10, obj);
+  env.__ks_v8_key_set(1, "acc");
+  env.__ks_v8_key_set(2, "inherited");
+  env.__ks_v8_key_set(3, "objVal");
+  env.__ks_v8_key_set(4, "first");
+  env.__ks_v8_key_set(5, "second");
+  env.__ks_v8_key_set(6, "num");
+  const base = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [1, 2]);
+  assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
+  assert.equal(getterCalls, 0);
+  assert.equal(state.memory[base + 16], 0);
+  assert.equal(state.memory[base + 20], 0);
+  const badBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 3]);
+  assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
+  assert.equal(getterCalls, 0);
+  assert.equal(state.memory[badBase + 16], 0);
+  assert.equal(state.memory[badBase + 20], 0);
+  const goodBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 6]);
+  assert.equal(env.__ks_v8_revalidate_slot(10), (1 << 0) | (1 << 1) | (1 << 5));
+  assert.equal(getterCalls, 0);
+  assert.equal(state.memory[goodBase + 16], 0);
+  assert.equal(state.memory[goodBase + 20] & 0xff, 4);
 });

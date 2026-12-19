@@ -7,8 +7,11 @@
 //! and reject any free identifier or unsupported syntax before execution.
 
 use boa_engine::{
-    object::JsObject, property::PropertyKey, value::Numeric, Context, JsBigInt, JsError, JsString,
-    JsValue as BoaValue,
+    object::JsObject,
+    property::PropertyKey,
+    string::JsStr,
+    value::{JsVariant, Numeric},
+    Context, JsBigInt, JsError, JsString, JsValue as BoaValue,
 };
 
 const MAX_SRC_LEN: usize = 512;
@@ -22,6 +25,7 @@ const MAX_OBJ_PROPS: usize = 8;
 const MAX_STR_LITS: usize = 16;
 const MAX_NUM_LITS: usize = 32;
 const MAX_CALL_ARGS: usize = 3;
+const MAX_CONCAT_PARTS: usize = 6;
 const MAX_EXPR_DEPTH: u32 = 32;
 
 const ALL_REGS_FREE: u16 = u16::MAX;
@@ -112,6 +116,11 @@ pub(crate) enum V8PlanOp {
         dst: u8,
         lhs: u8,
         rhs: u8,
+    },
+    ConcatMany {
+        dst: u8,
+        parts: [u8; MAX_CONCAT_PARTS],
+        len: u8,
     },
     SetThisProp {
         prop: u8,
@@ -303,6 +312,17 @@ fn exec_plan_inner<H: V8PlanHost>(
                 for i in 0..argc as usize {
                     call_args[i] = regs[arg_regs[i] as usize].clone();
                 }
+                let mut out_keys = [None, None];
+                if let Some((value, _mutated, _)) = callee.ks_try_call_small_scalar_plan_purity(
+                    &BoaValue::undefined(),
+                    &call_args[..argc as usize],
+                    ctx,
+                    &mut out_keys,
+                ) {
+                    regs[dst as usize] = value;
+                    side_effect_ran = true;
+                    continue;
+                }
                 match callee.call(&BoaValue::undefined(), &call_args[..argc as usize], ctx) {
                     Ok(value) => {
                         regs[dst as usize] = value;
@@ -326,6 +346,10 @@ fn exec_plan_inner<H: V8PlanHost>(
                 let left = regs[lhs as usize].clone();
                 let right = regs[rhs as usize].clone();
                 let result = exec_concat(&left, &right, ctx, side_effect_ran)?;
+                regs[dst as usize] = result;
+            }
+            V8PlanOp::ConcatMany { dst, parts, len } => {
+                let result = exec_concat_many(&regs, &parts[..len as usize], ctx, side_effect_ran)?;
                 regs[dst as usize] = result;
             }
             V8PlanOp::Return { src } => {
@@ -371,6 +395,160 @@ fn commit_staged_writes<H: V8PlanHost>(
     Ok(())
 }
 
+#[inline]
+fn f64_to_i32(x: f64) -> i32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0;
+    }
+    let t = x.trunc();
+    if t >= -2147483648.0 && t <= 2147483647.0 {
+        return t as i32;
+    }
+    t.rem_euclid(4294967296.0) as u32 as i32
+}
+
+fn write_i32_ascii(value: i32, buffer: &mut [u8; 16]) -> u8 {
+    let mut magnitude = value.unsigned_abs();
+    let mut cursor = buffer.len();
+    loop {
+        cursor -= 1;
+        buffer[cursor] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        cursor -= 1;
+        buffer[cursor] = b'-';
+    }
+    cursor as u8
+}
+
+fn fast_int_binary(op: V8BinaryOp, a: i32, b: i32) -> BoaValue {
+    match op {
+        V8BinaryOp::Add => a.checked_add(b).map_or_else(
+            || BoaValue::from(f64::from(a) + f64::from(b)),
+            BoaValue::from,
+        ),
+        V8BinaryOp::Sub => a.checked_sub(b).map_or_else(
+            || BoaValue::from(f64::from(a) - f64::from(b)),
+            BoaValue::from,
+        ),
+        V8BinaryOp::Mul => {
+            if (a == 0 && b < 0) || (b == 0 && a < 0) {
+                BoaValue::from(-0.0)
+            } else {
+                a.checked_mul(b).map_or_else(
+                    || BoaValue::from(f64::from(a) * f64::from(b)),
+                    BoaValue::from,
+                )
+            }
+        }
+        V8BinaryOp::Div => BoaValue::from(f64::from(a) / f64::from(b)),
+        V8BinaryOp::Rem => {
+            if b == 0 {
+                BoaValue::from(f64::NAN)
+            } else if a == i32::MIN && b == -1 {
+                BoaValue::from(-0.0)
+            } else {
+                let rem = a % b;
+                if rem == 0 && a < 0 {
+                    BoaValue::from(-0.0)
+                } else {
+                    BoaValue::from(rem)
+                }
+            }
+        }
+        V8BinaryOp::BitAnd => BoaValue::from(a & b),
+        V8BinaryOp::BitOr => BoaValue::from(a | b),
+        V8BinaryOp::BitXor => BoaValue::from(a ^ b),
+        V8BinaryOp::Shl => BoaValue::from(a.wrapping_shl((b as u32) & 31)),
+        V8BinaryOp::Shr => BoaValue::from(a.wrapping_shr((b as u32) & 31)),
+        V8BinaryOp::Ushr => {
+            let shifted = (a as u32).wrapping_shr((b as u32) & 31);
+            if shifted <= i32::MAX as u32 {
+                BoaValue::from(shifted as i32)
+            } else {
+                BoaValue::from(f64::from(shifted))
+            }
+        }
+    }
+}
+
+fn fast_float_binary(op: V8BinaryOp, a: f64, b: f64) -> BoaValue {
+    match op {
+        V8BinaryOp::Add => BoaValue::from(a + b),
+        V8BinaryOp::Sub => BoaValue::from(a - b),
+        V8BinaryOp::Mul => BoaValue::from(a * b),
+        V8BinaryOp::Div => BoaValue::from(a / b),
+        V8BinaryOp::Rem => BoaValue::from((a % b).copysign(a)),
+        V8BinaryOp::BitAnd => BoaValue::from(f64_to_i32(a) & f64_to_i32(b)),
+        V8BinaryOp::BitOr => BoaValue::from(f64_to_i32(a) | f64_to_i32(b)),
+        V8BinaryOp::BitXor => BoaValue::from(f64_to_i32(a) ^ f64_to_i32(b)),
+        V8BinaryOp::Shl => {
+            BoaValue::from(f64_to_i32(a).wrapping_shl((f64_to_i32(b) as u32) & 31))
+        }
+        V8BinaryOp::Shr => {
+            BoaValue::from(f64_to_i32(a).wrapping_shr((f64_to_i32(b) as u32) & 31))
+        }
+        V8BinaryOp::Ushr => {
+            let shifted = (f64_to_i32(a) as u32).wrapping_shr((f64_to_i32(b) as u32) & 31);
+            if shifted <= i32::MAX as u32 {
+                BoaValue::from(shifted as i32)
+            } else {
+                BoaValue::from(f64::from(shifted))
+            }
+        }
+    }
+}
+
+#[inline]
+fn fast_binary_value(op: V8BinaryOp, left: &BoaValue, right: &BoaValue) -> Option<BoaValue> {
+    match (left.variant(), right.variant()) {
+        (JsVariant::Integer32(a), JsVariant::Integer32(b)) => Some(fast_int_binary(op, a, b)),
+        (JsVariant::Integer32(a), JsVariant::Float64(b)) => {
+            Some(fast_float_binary(op, f64::from(a), b))
+        }
+        (JsVariant::Float64(a), JsVariant::Integer32(b)) => {
+            Some(fast_float_binary(op, a, f64::from(b)))
+        }
+        (JsVariant::Float64(a), JsVariant::Float64(b)) => Some(fast_float_binary(op, a, b)),
+        (JsVariant::String(s), JsVariant::Integer32(n)) if op == V8BinaryOp::Add => {
+            let mut buf = [0u8; 16];
+            let start = write_i32_ascii(n, &mut buf);
+            let digits = JsStr::latin1(&buf[start as usize..]);
+            Some(BoaValue::from(JsString::concat(s.as_str(), digits)))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn fast_unary_value(op: V8UnaryOp, value: &BoaValue) -> Option<BoaValue> {
+    match value.variant() {
+        JsVariant::Integer32(a) => Some(match op {
+            V8UnaryOp::Plus => BoaValue::from(a),
+            V8UnaryOp::Neg => {
+                if a == 0 {
+                    BoaValue::from(-0.0)
+                } else if a == i32::MIN {
+                    BoaValue::from(2147483648.0f64)
+                } else {
+                    BoaValue::from(-a)
+                }
+            }
+            V8UnaryOp::BitNot => BoaValue::from(!a),
+        }),
+        JsVariant::Float64(a) => Some(match op {
+            V8UnaryOp::Plus => BoaValue::from(a),
+            V8UnaryOp::Neg => BoaValue::from(-a),
+            V8UnaryOp::BitNot => BoaValue::from(!f64_to_i32(a)),
+        }),
+        _ => None,
+    }
+}
+
 fn exec_unary(
     op: V8UnaryOp,
     value: &BoaValue,
@@ -379,6 +557,9 @@ fn exec_unary(
 ) -> Result<BoaValue, V8PlanExec> {
     if !side_effect_ran && !is_plan_primitive(value) {
         return Err(V8PlanExec::Bail);
+    }
+    if let Some(result) = fast_unary_value(op, value) {
+        return Ok(result);
     }
     match op {
         V8UnaryOp::Plus => {
@@ -411,6 +592,9 @@ fn exec_binary(
     if !side_effect_ran && (!is_plan_primitive(left) || !is_plan_primitive(right)) {
         return Err(V8PlanExec::Bail);
     }
+    if let Some(result) = fast_binary_value(op, left, right) {
+        return Ok(result);
+    }
     match op {
         V8BinaryOp::Add => left.add(right, ctx),
         V8BinaryOp::Sub => left.sub(right, ctx),
@@ -436,6 +620,47 @@ fn exec_concat(
     let left = template_to_string(left, ctx, side_effect_ran)?;
     let right = template_to_string(right, ctx, side_effect_ran)?;
     let joined = JsString::concat(left.as_str(), right.as_str());
+    Ok(BoaValue::from(joined))
+}
+
+enum ConcatPart {
+    String(JsString),
+    Int { buf: [u8; 16], start: u8 },
+}
+
+fn exec_concat_many(
+    regs: &[BoaValue; MAX_REGS],
+    parts: &[u8],
+    ctx: &mut Context,
+    side_effect_ran: bool,
+) -> Result<BoaValue, V8PlanExec> {
+    let mut storage: [ConcatPart; MAX_CONCAT_PARTS] = std::array::from_fn(|_| ConcatPart::Int {
+        buf: [0; 16],
+        start: 0,
+    });
+    for (slot, &reg) in parts.iter().enumerate() {
+        let value = &regs[reg as usize];
+        if !side_effect_ran && !is_plan_primitive(value) {
+            return Err(V8PlanExec::Bail);
+        }
+        storage[slot] = match value.variant() {
+            JsVariant::String(s) => ConcatPart::String(s),
+            JsVariant::Integer32(n) => {
+                let mut buf = [0u8; 16];
+                let start = write_i32_ascii(n, &mut buf);
+                ConcatPart::Int { buf, start }
+            }
+            _ => ConcatPart::String(template_to_string(value, ctx, side_effect_ran)?),
+        };
+    }
+    let mut slices = [JsStr::EMPTY; MAX_CONCAT_PARTS];
+    for (slot, part) in storage.iter().enumerate().take(parts.len()) {
+        slices[slot] = match part {
+            ConcatPart::String(s) => s.as_str(),
+            ConcatPart::Int { buf, start } => JsStr::latin1(&buf[*start as usize..]),
+        };
+    }
+    let joined = JsString::concat_array(&slices[..parts.len()]);
     Ok(BoaValue::from(joined))
 }
 
@@ -610,6 +835,16 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
             V8PlanOp::Concat { dst, lhs, rhs } => {
                 if dst >= regs || lhs >= regs || rhs >= regs {
                     return false;
+                }
+            }
+            V8PlanOp::ConcatMany { dst, parts, len } => {
+                if dst >= regs || !(2..=6).contains(&len) {
+                    return false;
+                }
+                for &part in &parts[..usize::from(len)] {
+                    if part >= regs {
+                        return false;
+                    }
                 }
             }
             V8PlanOp::SetThisProp { prop, src } => {
@@ -1557,7 +1792,162 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn template_may_call_param(&self) -> bool {
+        let rest = self.src[self.pos..].as_bytes();
+        self.params.iter().any(|&param| {
+            let name = param.as_bytes();
+            let mut idx = 0;
+            while idx + name.len() <= rest.len() {
+                if &rest[idx..idx + name.len()] == name {
+                    let mut after = idx + name.len();
+                    while matches!(
+                        rest.get(after),
+                        Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+                    ) {
+                        after += 1;
+                    }
+                    if rest.get(after) == Some(&b'(') {
+                        return true;
+                    }
+                }
+                idx += 1;
+            }
+            false
+        })
+    }
+
+    fn emit_concat_many_parts(&mut self, parts: &[u8]) -> Option<u8> {
+        let first = parts[0];
+        let result = if (self.regs.pinned & (1u16 << first)) == 0 {
+            first
+        } else {
+            self.alloc_reg()?
+        };
+        let mut chunk = [0u8; MAX_CONCAT_PARTS];
+        chunk[0] = first;
+        let mut chunk_len = 1usize;
+        for &reg in &parts[1..] {
+            if chunk_len == MAX_CONCAT_PARTS {
+                self.emit(V8PlanOp::ConcatMany {
+                    dst: result,
+                    parts: chunk,
+                    len: chunk_len as u8,
+                })?;
+                for &part in &chunk[1..chunk_len] {
+                    self.release_reg(part);
+                }
+                chunk = [0u8; MAX_CONCAT_PARTS];
+                chunk[0] = result;
+                chunk_len = 1;
+            }
+            chunk[chunk_len] = reg;
+            chunk_len += 1;
+        }
+        if chunk_len >= 2 {
+            self.emit(V8PlanOp::ConcatMany {
+                dst: result,
+                parts: chunk,
+                len: chunk_len as u8,
+            })?;
+            for &part in &chunk[1..chunk_len] {
+                self.release_reg(part);
+            }
+        }
+        Some(result)
+    }
+
     fn parse_template(&mut self) -> Option<u8> {
+        if self.has_call_param || self.template_may_call_param() {
+            return self.parse_template_streaming();
+        }
+        self.pos += 1;
+        let mut parts: Vec<u8> = Vec::new();
+        let mut chunk = String::new();
+        let mut has_substitution = false;
+        loop {
+            let byte = self.peek()?;
+            if byte == b'`' {
+                self.pos += 1;
+                break;
+            }
+            if byte == b'\\' {
+                self.pos += 1;
+                let escape = self.peek()?;
+                self.pos += 1;
+                match escape {
+                    b'\\' => chunk.push('\\'),
+                    b'`' => chunk.push('`'),
+                    b'$' => chunk.push('$'),
+                    b'\'' => chunk.push('\''),
+                    b'"' => chunk.push('"'),
+                    b'n' => chunk.push('\n'),
+                    b't' => chunk.push('\t'),
+                    b'r' => chunk.push('\r'),
+                    _ => return None,
+                }
+                continue;
+            }
+            if byte == b'$' && self.peek_at(1) == Some(b'{') {
+                has_substitution = true;
+                if !chunk.is_empty() {
+                    let lit = self.add_str_lit(&chunk)?;
+                    chunk.clear();
+                    let lit_reg = self.alloc_reg()?;
+                    self.emit(V8PlanOp::LoadStr { dst: lit_reg, lit })?;
+                    parts.push(lit_reg);
+                }
+                self.pos += 2;
+                let expr_reg = self.parse_expr()?;
+                self.skip_ws();
+                if self.peek() != Some(b'}') {
+                    return None;
+                }
+                self.pos += 1;
+                parts.push(expr_reg);
+                continue;
+            }
+            if byte == b'\n' || byte == b'\r' {
+                return None;
+            }
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            chunk.push(ch);
+        }
+        if !chunk.is_empty() {
+            let lit = self.add_str_lit(&chunk)?;
+            let lit_reg = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadStr { dst: lit_reg, lit })?;
+            parts.push(lit_reg);
+        }
+        if parts.is_empty() {
+            let lit = self.add_str_lit("")?;
+            let dst = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadStr { dst, lit })?;
+            return Some(dst);
+        }
+        if !has_substitution {
+            return Some(parts[0]);
+        }
+        if parts.len() == 1 {
+            let empty_lit = self.add_str_lit("")?;
+            let empty_reg = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadStr {
+                dst: empty_reg,
+                lit: empty_lit,
+            })?;
+            let expr_reg = parts[0];
+            self.emit(V8PlanOp::Concat {
+                dst: empty_reg,
+                lhs: empty_reg,
+                rhs: expr_reg,
+            })?;
+            self.release_reg(expr_reg);
+            return Some(empty_reg);
+        }
+        self.emit_concat_many_parts(&parts)
+    }
+
+    fn parse_template_streaming(&mut self) -> Option<u8> {
         self.pos += 1;
         let mut current: Option<u8> = None;
         let mut chunk = String::new();
@@ -1949,6 +2339,44 @@ mod tests {
         );
     }
 
+    fn js_number_literal(value: f64) -> String {
+        if value.is_nan() {
+            "NaN".to_string()
+        } else if value == f64::INFINITY {
+            "Infinity".to_string()
+        } else if value == f64::NEG_INFINITY {
+            "-Infinity".to_string()
+        } else {
+            format!("{value:?}")
+        }
+    }
+
+    fn assert_number_bits(actual: f64, expected: f64, label: &str) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{label}: expected NaN, got {actual}");
+        } else {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{label}: expected {expected:?}, got {actual:?}"
+            );
+        }
+    }
+
+    fn assert_exec_matches_eval(
+        src: &str,
+        args: &[BoaValue],
+        script: &str,
+        ctx: &mut Context,
+    ) {
+        let mut host = MockHost::new(&[]);
+        let actual = num_of(run(src, args, &mut host, ctx));
+        let expected = eval(ctx, script)
+            .as_number()
+            .unwrap_or_else(|| panic!("expected number for: {script}"));
+        assert_number_bits(actual, expected, src);
+    }
+
     #[test]
     fn positive_workload_patterns() {
         let mut ctx = Context::default();
@@ -2300,6 +2728,371 @@ mod tests {
     }
 
     #[test]
+    fn f64_to_i32_matches_boa_toint32() {
+        let mut ctx = Context::default();
+        let cases = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.9,
+            -1.9,
+            2147483647.0,
+            2147483648.0,
+            -2147483648.0,
+            -2147483649.0,
+            4294967295.0,
+            4294967296.0,
+            4294967297.0,
+            -4294967296.5,
+            1e20,
+            -1e20,
+        ];
+        for value in cases {
+            let script = format!("({}) | 0", js_number_literal(value));
+            let expected = eval(&mut ctx, &script)
+                .as_i32()
+                .unwrap_or_else(|| panic!("expected int32 for {script}"));
+            assert_eq!(f64_to_i32(value), expected, "value {value}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_fast_paths_match_boa() {
+        let mut ctx = Context::default();
+        let mut host = MockHost::new(&[]);
+
+        assert_exec_matches_eval(
+            "f(a, b) { return a + b; }",
+            &[BoaValue::from(i32::MAX), BoaValue::from(1)],
+            "2147483647 + 1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a - b; }",
+            &[BoaValue::from(i32::MIN), BoaValue::from(1)],
+            "(-2147483648) - 1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a * b; }",
+            &[BoaValue::from(i32::MIN), BoaValue::from(-1)],
+            "(-2147483648) * -1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a % b; }",
+            &[BoaValue::from(1), BoaValue::from(0)],
+            "1 % 0",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a * b; }",
+            &[BoaValue::from(0), BoaValue::from(-1)],
+            "0 * -1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a * b; }",
+            &[BoaValue::from(-0.0f64), BoaValue::from(1)],
+            "-0.0 * 1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a % b; }",
+            &[BoaValue::from(-4), BoaValue::from(2)],
+            "-4 % 2",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a % b; }",
+            &[BoaValue::from(-4.5f64), BoaValue::from(2)],
+            "-4.5 % 2",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a) { return -a; }",
+            &[BoaValue::from(0)],
+            "-0",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a >>> b; }",
+            &[BoaValue::from(-1), BoaValue::from(0)],
+            "-1 >>> 0",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a >>> b; }",
+            &[BoaValue::from(-1), BoaValue::from(1)],
+            "-1 >>> 1",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a >>> b; }",
+            &[BoaValue::from(-1.0f64), BoaValue::from(0)],
+            "(-1.0) >>> 0",
+            &mut ctx,
+        );
+        assert_exec_matches_eval(
+            "f(a, b) { return a / b; }",
+            &[BoaValue::from(1), BoaValue::from(0)],
+            "1 / 0",
+            &mut ctx,
+        );
+
+        let min_neg = num_of(run(
+            "f(a) { return -a; }",
+            &[BoaValue::from(i32::MIN)],
+            &mut host,
+            &mut ctx,
+        ));
+        assert_number_bits(min_neg, 2147483648.0, "neg i32::MIN");
+
+        let min_rem = num_of(run(
+            "f(a, b) { return a % b; }",
+            &[BoaValue::from(i32::MIN), BoaValue::from(-1)],
+            &mut host,
+            &mut ctx,
+        ));
+        assert_number_bits(min_rem, -0.0, "i32::MIN % -1");
+
+        for value in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e20,
+            -1e20,
+            4294967295.0,
+            -2147483648.5,
+            1.5,
+        ] {
+            let literal = js_number_literal(value);
+            let arg = BoaValue::from(value);
+            assert_exec_matches_eval(
+                "f(a) { return a | 0; }",
+                std::slice::from_ref(&arg),
+                &format!("({literal}) | 0"),
+                &mut ctx,
+            );
+            assert_exec_matches_eval(
+                "f(a) { return ~a; }",
+                std::slice::from_ref(&arg),
+                &format!("~({literal})"),
+                &mut ctx,
+            );
+            assert_exec_matches_eval(
+                "f(a) { return a >>> 0; }",
+                std::slice::from_ref(&arg),
+                &format!("({literal}) >>> 0"),
+                &mut ctx,
+            );
+        }
+
+        let added = str_of(run(
+            "f(s, n) { return s + n; }",
+            &[str_val("v"), BoaValue::from(i32::MIN)],
+            &mut host,
+            &mut ctx,
+        ));
+        let expected = eval(&mut ctx, "'v' + (-2147483648)")
+            .as_string()
+            .expect("string")
+            .to_std_string_lossy();
+        assert_eq!(added, expected);
+    }
+
+    #[test]
+    fn concat_many_matches_boa_string_semantics() {
+        let mut ctx = Context::default();
+        let mut host = MockHost::new(&[]);
+
+        let long_plan = compile("echoLong(prefix, text, suffix) { return `${prefix}|${text}|${suffix}`; }");
+        assert!(long_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::ConcatMany { len: 5, .. })));
+        assert!(!long_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::Concat { .. })));
+        let long_result = str_of(exec_plan(
+            &long_plan,
+            &[str_val("left"), str_val("middle"), str_val("right")],
+            &mut host,
+            &mut ctx,
+        ));
+        let long_expected = eval(&mut ctx, "`left|middle|right`")
+            .as_string()
+            .expect("string")
+            .to_std_string_lossy();
+        assert_eq!(long_result, long_expected);
+
+        for text in [BoaValue::from(-42), BoaValue::from(i32::MIN)] {
+            let result = str_of(exec_plan(
+                &long_plan,
+                &[str_val("v"), text.clone(), str_val("end")],
+                &mut host,
+                &mut ctx,
+            ));
+            let script = format!("`v|${{({})}}|end`", match text.variant() {
+                JsVariant::Integer32(n) => n.to_string(),
+                _ => panic!("expected integer arg"),
+            });
+            let expected = eval(&mut ctx, &script)
+                .as_string()
+                .expect("string")
+                .to_std_string_lossy();
+            assert_eq!(result, expected, "text {script}");
+        }
+
+        let wide_plan = compile("echoWide(text, n) { return `Ω${text.slice(n % 7)}✓${text.length}`; }");
+        assert!(wide_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::ConcatMany { len: 4, .. })));
+        assert!(!wide_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::Concat { .. })));
+        let units = [0xD800u16, 0x0041, 0x03A9, 0xDF00, 0x4E00, 0x0031];
+        let text = BoaValue::from(JsString::from(&units[..]));
+        let arg_units = units
+            .iter()
+            .map(|unit| unit.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for n in [0i32, 1, 5, 8] {
+            let actual = value_of(exec_plan(
+                &wide_plan,
+                &[text.clone(), BoaValue::from(n)],
+                &mut host,
+                &mut ctx,
+            ))
+            .as_string()
+            .expect("string")
+            .to_vec();
+            let script = format!(
+                "(function(text, n) {{ return `Ω${{text.slice(n % 7)}}✓${{text.length}}`; }})(String.fromCharCode({arg_units}), {n})"
+            );
+            let expected = eval(&mut ctx, &script)
+                .as_string()
+                .expect("string")
+                .to_vec();
+            assert_eq!(actual, expected, "n {n}");
+        }
+
+        let many_plan = compile("f(a) { return `${a}1${a}2${a}3${a}4`; }");
+        let chunk_lens: Vec<u8> = many_plan
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                V8PlanOp::ConcatMany { len, .. } => Some(*len),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunk_lens, vec![6, 3]);
+        let many_result = str_of(exec_plan(
+            &many_plan,
+            &[str_val("x")],
+            &mut host,
+            &mut ctx,
+        ));
+        let many_expected = eval(
+            &mut ctx,
+            "(() => { const a = 'x'; return `${a}1${a}2${a}3${a}4`; })()",
+        )
+        .as_string()
+        .expect("string")
+        .to_std_string_lossy();
+        assert_eq!(many_result, many_expected);
+    }
+
+    #[test]
+    fn pingpong_call_param_matches_boa_and_hits_small_scalar_plan() {
+        let mut ctx = Context::default();
+        eval(
+            &mut ctx,
+            r#"
+            (() => {
+                const evt = { id: 4, kind: "tick" };
+                const cb = (e, scale) => {
+                    const same = e === evt ? 1 : 0;
+                    return (Math.imul(e.id, scale) + same) | 0;
+                };
+                globalThis.__ppEvt = evt;
+                globalThis.__ppCb = cb;
+                return cb;
+            })()
+            "#,
+        );
+        let evt = eval(&mut ctx, "globalThis.__ppEvt");
+        let cb = eval(&mut ctx, "globalThis.__ppCb");
+        let mut keys = [None, None];
+        let purity = cb
+            .as_object()
+            .expect("cb object")
+            .ks_try_call_small_scalar_plan_purity(
+                &BoaValue::undefined(),
+                &[evt.clone(), BoaValue::from(3)],
+                &mut ctx,
+                &mut keys,
+            );
+        assert!(
+            purity.is_some(),
+            "pingpong cb must be handled by the small scalar plan"
+        );
+
+        let plan = compile(
+            "emit(evt, cb) { const id = evt.id; const len = evt.kind.length; const out = cb(evt, this.scale); return (out + id + len) | 0; }",
+        );
+        let mut host = MockHost::new(&[("scale", BoaValue::from(3))]);
+        let actual = num_of(exec_plan(
+            &plan,
+            &[evt.clone(), cb.clone()],
+            &mut host,
+            &mut ctx,
+        ));
+        let expected = eval(
+            &mut ctx,
+            r#"
+            (() => {
+                const evt = globalThis.__ppEvt;
+                const cb = globalThis.__ppCb;
+                const id = evt.id;
+                const len = evt.kind.length;
+                const out = cb(evt, 3);
+                return (out + id + len) | 0;
+            })()
+            "#,
+        )
+        .as_number()
+        .expect("number");
+        assert_eq!(actual, expected);
+        assert_eq!(actual, 21.0);
+
+        let other = eval(&mut ctx, "({ id: 4, kind: 'tick' })");
+        let mut host2 = MockHost::new(&[("scale", BoaValue::from(3))]);
+        let actual2 = num_of(exec_plan(
+            &plan,
+            &[other, cb.clone()],
+            &mut host2,
+            &mut ctx,
+        ));
+        let expected2 = eval(
+            &mut ctx,
+            "(function(evt, cb) { const id = evt.id; const len = evt.kind.length; const out = cb(evt, 3); return (out + id + len) | 0; })({ id: 4, kind: 'tick' }, globalThis.__ppCb)",
+        )
+        .as_number()
+        .expect("number");
+        assert_eq!(actual2, expected2);
+        assert_eq!(actual2, 20.0);
+    }
+
+    #[test]
     fn arrows_and_literals() {
         let mut ctx = Context::default();
         let mut host = MockHost::new(&[]);
@@ -2628,5 +3421,14 @@ mod tests {
         let too_long = format!("f() {{ return 1; }}{}", " ".repeat(MAX_SRC_LEN));
         assert!(too_long.len() > MAX_SRC_LEN);
         assert_no_plan(&too_long);
+    }
+
+    #[test]
+    fn concat_many_preserves_pinned_local_register() {
+        let mut ctx = Context::default();
+        let src = "f(a) { const x = a; const s = `${x}-${x}`; return `${x}:${s}`; }";
+        let mut host = MockHost::new(&[]);
+        let got = str_of(run(src, &[str_val("ab")], &mut host, &mut ctx));
+        assert_eq!(got, "ab:ab-ab");
     }
 }
