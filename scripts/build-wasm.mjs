@@ -9149,7 +9149,22 @@ function __ks_v8_get_id_lease(slot, keyId, allowFallback) {
         if (desc !== undefined && (negFlags !== 0 || setMayRun)) {
           __ksHintSet(slot, keyId, negFlags | (setMayRun ? 0x80 : 0));
         }
-        if (!allowFallback) return 0;
+        if (!allowFallback) {
+          if (
+            desc === undefined &&
+            plain &&
+            typeof obj === "object" &&
+            !__ksArrayBufferIsView(obj) &&
+            !__ksArrIsArray(obj) &&
+            !__ksChainUnsafe.has(obj) &&
+            __ksReflectIsExtensible(obj)
+          ) {
+            mem = getUint32ArrayMemory0();
+            mem[meta + 4] = 1024;
+            mem[meta + 8] = 0;
+          }
+          return 0;
+        }
         const r = __ksHostRet(obj[key]);
         mem = getUint32ArrayMemory0();
         mem[meta + 4] = 16 | negFlags;

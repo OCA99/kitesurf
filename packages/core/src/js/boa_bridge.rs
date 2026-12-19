@@ -830,6 +830,7 @@ const BOA_LEASE_KEY_INELIGIBLE: u32 = 64;
 const BOA_LEASE_VIRTUAL: u32 = 128;
 const BOA_LEASE_INHERITED: u32 = 256;
 const BOA_LEASE_V8_FN: u32 = 512;
+const BOA_LEASE_ABSENT_CREATABLE: u32 = 1024;
 const PROP_LEASE_STRINGS: usize = 64;
 const PROP_LEASE_STRING_MAX: usize = 512;
 const ENUM_LEASE_KEYS: usize = 64;
@@ -2126,6 +2127,10 @@ fn prop_lease_fill(
         }
         return value.map(Some);
     }
+    if flags & BOA_LEASE_ABSENT_CREATABLE != 0 {
+        has_lease_record(slot, key_id, false, true);
+        return Ok(None);
+    }
     if flags & BOA_LEASE_READ == 0 {
         return Ok(None);
     }
@@ -2164,7 +2169,7 @@ fn try_prop_lease_set(
     value: &BoaValue,
     ctx: &mut Context,
 ) -> Option<JsResult<bool>> {
-    if !value_leases_live() {
+    if !value_leases_live() && boa_state() & BOA_STATE_HAS == 0 {
         return None;
     }
     if let Some(lv) = scalar_lease_val(value) {
@@ -2187,7 +2192,9 @@ fn try_prop_lease_set(
                 return Some(Ok(true));
             }
             2 => {
+                mark_positive_lease_live();
                 boa_lease_mark_dirty();
+                invalidate_enum_leases();
                 bump_proto_key_gen(key_id);
                 bump_has_key_gen(key_id);
                 has_lease_record(slot, key_id, true, true);
@@ -2197,7 +2204,53 @@ fn try_prop_lease_set(
             _ => unreachable!("scalar lease set outcome"),
         }
     }
-    let (prev_val, flags) = prop_lease_lookup(slot, key_id)?;
+    let Some((prev_val, flags)) = prop_lease_lookup(slot, key_id) else {
+        if !has_lease_lookup(slot, key_id).is_some_and(|(present, c)| !present && c) {
+            return None;
+        }
+        let JsVariant::String(s) = value.variant() else {
+            return None;
+        };
+        let epoch = boa_to_v8_epoch();
+        if epoch == 0 {
+            return None;
+        }
+        let lv = if let Some(id) = boa_string_intern_id(&s) {
+            LeaseVal {
+                tag: LV_STR,
+                aux: 0,
+                bits: u64::from(id),
+            }
+        } else if s.len() <= PROP_LEASE_STRING_MAX {
+            let aux = boa_lease_string_push(s.clone())?;
+            LeaseVal {
+                tag: LV_BOA_STR,
+                aux,
+                bits: 0,
+            }
+        } else {
+            return None;
+        };
+        prop_lease_prepare(slot, key_id);
+        if boa_to_v8_epoch() != epoch {
+            return None;
+        }
+        let created = PROP_LEASES.with(|cell| {
+            cell.borrow_mut()
+                .create_scalar(slot, key_id, lv.tag, lv.aux, lv.bits, epoch)
+        });
+        if created == Some(2) {
+            mark_positive_lease_live();
+            boa_lease_mark_dirty();
+            invalidate_enum_leases();
+            bump_proto_key_gen(key_id);
+            bump_has_key_gen(key_id);
+            has_lease_record(slot, key_id, true, true);
+            v8_plan_clear_key(key_id);
+            return Some(Ok(true));
+        }
+        return None;
+    };
     if flags & (PROP_FLAG_VIRTUAL | PROP_FLAG_INHERITED) != 0 {
         return None;
     }
@@ -3528,6 +3581,12 @@ impl V8PlanHost for BridgeV8PlanHost {
         }
         match prop_lease_fill(child_slot, key_id, Some(key), handle, &target, false, ctx) {
             Ok(Some(_)) => {
+                matches!(
+                    try_prop_lease_set(child_slot, key_id, &val, ctx),
+                    Some(Ok(true))
+                )
+            }
+            Ok(None) if has_lease_lookup(child_slot, key_id).is_some_and(|(p, c)| !p && c) => {
                 matches!(
                     try_prop_lease_set(child_slot, key_id, &val, ctx),
                     Some(Ok(true))

@@ -1187,7 +1187,7 @@ fn ensure_index_lease(slot: u32, ctx: &mut Context) -> bool {
                     b.pristine_subarray = false;
                     skip = true;
                 } else if b.hits <= 1 {
-                    b.cooldown = 255;
+                    b.cooldown = 4;
                     b.epoch = epoch;
                     b.kind = 0;
                     b.pristine = false;

@@ -3276,6 +3276,11 @@ test("prop lease object values are plain objects, arrays or TypedArrays only", (
   env.__ks_v8_mirror_set(7, attrs);
   env.__ks_v8_key_set(6, "data-i");
   assert.equal(env.__ks_v8_get_id_lease(7, 6, 0), 0);
+  assert.equal(readLeaseFlags(state), 1024);
+  const sealed = Object.preventExtensions({ id: "b" });
+  env.__ks_v8_mirror_set(8, sealed);
+  assert.equal(env.__ks_v8_get_id_lease(8, 6, 0), 0);
+  assert.equal(readLeaseFlags(state), 0);
   attrs["data-i"] = "42";
   const got = env.__ks_v8_get_id_lease(7, 6, 0);
   assert.ok(Number.isNaN(got));
