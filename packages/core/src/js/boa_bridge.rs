@@ -2125,6 +2125,8 @@ thread_local! {
         const { RefCell::new([V8PlanBinding::EMPTY; V8_BIND_CAP]) };
     static V8_PLAN_BIND_NEXT: Cell<usize> = const { Cell::new(0) };
     static V8_PLAN_ANY_BOUND: Cell<bool> = const { Cell::new(false) };
+    static V8_BOUND_KEY_BLOOM: Cell<u64> = const { Cell::new(0) };
+    static V8_ACTIVE_BOUND: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static V8_PLAN_USES_STR_SLICE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -2147,6 +2149,12 @@ fn v8_plan_clear_slot(slot: u32) {
                 *entry = V8PlanBinding::EMPTY;
             }
         }
+        V8_ACTIVE_BOUND.with(|act| {
+            act.borrow_mut().retain(|&idx| {
+                let e = &binds[idx as usize];
+                e.state == V8_PLAN_STATE_BOUND && e.plan_id != 0
+            });
+        });
     });
 }
 
@@ -2157,16 +2165,24 @@ fn v8_plan_clear_key(key_id: u32) {
     if key_id == SPECIAL_PROTOTYPE_KEY_ID.with(Cell::get) {
         invalidate_proto_cache();
     }
-    if !V8_PLAN_ANY_BOUND.with(Cell::get) {
+    let bit = 1u64 << (key_id & 63);
+    if V8_BOUND_KEY_BLOOM.with(Cell::get) & bit == 0 {
         return;
     }
-    V8_PLAN_BINDINGS.with(|cell| {
-        let mut binds = cell.borrow_mut();
-        for entry in binds.iter_mut() {
-            if entry.key_id == key_id {
-                entry.epoch = 0;
-            }
+    V8_ACTIVE_BOUND.with(|act| {
+        let active = act.borrow();
+        if active.is_empty() {
+            return;
         }
+        V8_PLAN_BINDINGS.with(|cell| {
+            let mut binds = cell.borrow_mut();
+            for &idx in active.iter() {
+                let entry = &mut binds[idx as usize];
+                if entry.key_id == key_id {
+                    entry.epoch = 0;
+                }
+            }
+        });
     });
 }
 
@@ -2199,6 +2215,7 @@ fn v8_plan_upsert(
 ) {
     let base = v8_plan_set(slot, key_id, mode) * V8_BIND_WAYS;
     let mut inserted = false;
+    let mut written_idx = 0usize;
     V8_PLAN_BINDINGS.with(|cell| {
         let mut binds = cell.borrow_mut();
         for i in base..base + V8_BIND_WAYS {
@@ -2213,6 +2230,7 @@ fn v8_plan_upsert(
                 entry.epoch = epoch;
                 entry.hits = 0;
                 entry.zero_hit_epochs = zero_hit_epochs;
+                written_idx = i;
                 return;
             }
         }
@@ -2244,13 +2262,22 @@ fn v8_plan_upsert(
             hits: 0,
             zero_hit_epochs,
         };
+        written_idx = idx;
         inserted = true;
     });
     if inserted {
         V8_PLAN_BIND_NEXT.with(|c| c.set(c.get().wrapping_add(1)));
     }
     V8_PLAN_ANY_BOUND.with(|c| c.set(true));
-    if plan_id != 0 {
+    if state == V8_PLAN_STATE_BOUND && plan_id != 0 {
+        V8_BOUND_KEY_BLOOM.with(|c| c.set(c.get() | (1u64 << (key_id & 63))));
+        V8_ACTIVE_BOUND.with(|act| {
+            let mut active = act.borrow_mut();
+            let pos = written_idx as u16;
+            if !active.contains(&pos) {
+                active.push(pos);
+            }
+        });
         BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_LIVE | BOA_STATE_VALUE));
     }
 }
@@ -2301,34 +2328,39 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
     let mut binds = [(0u32, 0u8, 0u8); 4];
     let mut bind_idx = [usize::MAX; 4];
     let mut bind_count = 0usize;
-    V8_PLAN_BINDINGS.with(|cell| {
-        let table = cell.borrow();
-        if let Some(target) = table.get(target_idx) {
-            if target.slot == slot
-                && target.state == V8_PLAN_STATE_BOUND
-                && target.plan_id != 0
-            {
-                bind_idx[0] = target_idx;
-                binds[0] = (target.key_id, target.mode, target.plan_id);
-                bind_count = 1;
-            }
-        }
-        for (idx, entry) in table.iter().enumerate() {
-            if idx == target_idx {
-                continue;
-            }
-            if entry.slot == slot
-                && entry.state == V8_PLAN_STATE_BOUND
-                && entry.plan_id != 0
-            {
-                if bind_count >= 4 {
-                    break;
+    V8_ACTIVE_BOUND.with(|act| {
+        let active = act.borrow();
+        V8_PLAN_BINDINGS.with(|cell| {
+            let table = cell.borrow();
+            if let Some(target) = table.get(target_idx) {
+                if target.slot == slot
+                    && target.state == V8_PLAN_STATE_BOUND
+                    && target.plan_id != 0
+                {
+                    bind_idx[0] = target_idx;
+                    binds[0] = (target.key_id, target.mode, target.plan_id);
+                    bind_count = 1;
                 }
-                bind_idx[bind_count] = idx;
-                binds[bind_count] = (entry.key_id, entry.mode, entry.plan_id);
-                bind_count += 1;
             }
-        }
+            for &raw_idx in active.iter() {
+                let idx = raw_idx as usize;
+                if idx == target_idx {
+                    continue;
+                }
+                let entry = &table[idx];
+                if entry.slot == slot
+                    && entry.state == V8_PLAN_STATE_BOUND
+                    && entry.plan_id != 0
+                {
+                    if bind_count >= 4 {
+                        break;
+                    }
+                    bind_idx[bind_count] = idx;
+                    binds[bind_count] = (entry.key_id, entry.mode, entry.plan_id);
+                    bind_count += 1;
+                }
+            }
+        });
     });
     if bind_count < 2 {
         return false;
@@ -2991,7 +3023,8 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
     }
     let result = f(ctx);
     sync_plan_math_ok(ctx);
-    if KEEP_LEASE {
+    let exiting_to_v8 = ENTRY.with(|cell| cell.get().depth == 1);
+    if KEEP_LEASE && !exiting_to_v8 {
         let state = boa_state();
         if guard.for_in_live || state & BOA_STATE_ENUM != 0 {
             bump_for_in_epoch();
