@@ -867,6 +867,7 @@ let __ksPureCtorProbeFirst = 0;
 let __ksV8PlanSeq = 0;
 const __ksV8PlanBrandById = [];
 __ksReflectSetProto(__ksV8PlanBrandById, null);
+const __ksBrandPairOk = new __ksWeakMapCtor();
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
   if (protos !== null && typeof protos === "object") {
@@ -5881,6 +5882,8 @@ function __ksCheckProtoBrand(obj, ownerProto, brandName) {
     return 0;
   }
   if (__ksCheckV8TypeError() !== 1) return 0;
+  let inner = __ksDirectCall(__ksWmGet, __ksBrandPairOk, bd.value);
+  if (inner !== undefined && __ksDirectCall(__ksWmGet, inner, ctor) === brandName) return 1;
   let brandSrc;
   let ctorSrc;
   try {
@@ -5890,8 +5893,12 @@ function __ksCheckProtoBrand(obj, ownerProto, brandName) {
     return 0;
   }
   const ctorName = __ksParseBrandMethodSrc(brandSrc, brandName);
-  if (ctorName === null) return 0;
-  if (!__ksCtorSrcMatchesBrand(ctorSrc, ctorName, brandSrc)) return 0;
+  if (ctorName === null || !__ksCtorSrcMatchesBrand(ctorSrc, ctorName, brandSrc)) return 0;
+  if (inner === undefined) {
+    inner = new __ksWeakMapCtor();
+    __ksDirectCall(__ksWmSet, __ksBrandPairOk, bd.value, inner);
+  }
+  __ksDirectCall(__ksWmSet, inner, ctor, brandName);
   return 1;
 }
 function __ksRefreshV8PlanIntrinsicBits(pb, brandOk) {

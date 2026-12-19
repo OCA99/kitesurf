@@ -2128,6 +2128,7 @@ fn prop_lease_fill(
         return value.map(Some);
     }
     if flags & BOA_LEASE_ABSENT_CREATABLE != 0 {
+        HAS_TRAP_SEEN.with(|c| c.set(true));
         has_lease_record(slot, key_id, false, true);
         return Ok(None);
     }
@@ -3625,7 +3626,52 @@ fn try_exec_v8_scalar_plan(
             .and_then(|p| p.as_ref())
             .and_then(|p| p.as_ref())?;
         if !compiled.plan.is_pure_num {
-            return None;
+            use crate::js::v8_scalar_plan::V8PlanOp;
+            match compiled.plan.ops.as_slice() {
+                [V8PlanOp::LoadThisProp { dst, prop: 0 }, V8PlanOp::Return { src }]
+                    if dst == src =>
+                {
+                    let prop_key = compiled.this_key_ids[0];
+                    if prop_key == 0 {
+                        return None;
+                    }
+                    let (lv, _) = prop_lease_lookup(slot, prop_key)?;
+                    return lease_val_to_boa(lv, ctx);
+                }
+                [V8PlanOp::LoadThisProp { dst: d0, prop: 0 }, V8PlanOp::LoadObjProp {
+                    dst: d1,
+                    src: s0,
+                    prop: 0,
+                }, V8PlanOp::LogicalOrStr {
+                    dst: d2,
+                    src: s1,
+                    lit: 0,
+                }, V8PlanOp::Return { src: s2 }]
+                    if d0 == s0 && d1 == s1 && d2 == s2 =>
+                {
+                    let prop_key = compiled.this_key_ids[0];
+                    let obj_key = compiled.obj_key_ids[0];
+                    if prop_key == 0 || obj_key == 0 {
+                        return None;
+                    }
+                    let (lv, _) = prop_lease_lookup(slot, prop_key)?;
+                    if lv.tag != LV_OBJ {
+                        return None;
+                    }
+                    let (child_lv, _) = prop_lease_lookup(lv.aux, obj_key)?;
+                    let s = match child_lv.tag {
+                        LV_STR => cached_boa_string(child_lv.bits as u32)?,
+                        LV_BOA_STR => boa_lease_string_get(child_lv.aux)?,
+                        _ => return None,
+                    };
+                    return if s.is_empty() {
+                        compiled.plan.str_lit_js.first().cloned().map(BoaValue::from)
+                    } else {
+                        Some(BoaValue::from(s))
+                    };
+                }
+                _ => return None,
+            }
         }
         let prop_count = compiled.plan.this_props.len();
         if prop_count == 0 {
