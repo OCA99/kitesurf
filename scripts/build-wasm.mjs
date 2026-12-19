@@ -5598,8 +5598,16 @@ function __ks_v8_get_id_direct(slot, keyId) {
         return __ksNaN;
       }
       if (v === __ksLastStr) {
+        const id = __ksLastStrId;
         __ksHostVal = undefined;
-        __ksWriteHostMeta(13, __ksLastStrId);
+        if (id <= 1024) {
+          const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+          const mem = getUint32ArrayMemory0();
+          mem[idx] = 13;
+          mem[idx + 1] = id;
+          return __ksNaN;
+        }
+        __ksWriteHostMeta(13, id);
         return __ksNaN;
       }
       const id = __ksStrToId.get(v);
@@ -5607,10 +5615,25 @@ function __ks_v8_get_id_direct(slot, keyId) {
         __ksLastStr = v;
         __ksLastStrId = id;
         __ksHostVal = undefined;
+        if (id <= 1024) {
+          const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+          const mem = getUint32ArrayMemory0();
+          mem[idx] = 13;
+          mem[idx + 1] = id;
+          return __ksNaN;
+        }
         __ksWriteHostMeta(13, id);
         return __ksNaN;
       }
       return __ksPackHostRet(v);
+    }
+    if (t === "undefined") {
+      __ksHostVal = undefined;
+      const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+      const mem = getUint32ArrayMemory0();
+      mem[idx] = 0;
+      mem[idx + 1] = 0;
+      return __ksNaN;
     }
     return __ksPackHostRet(v);
   } catch (e) {
@@ -5850,7 +5873,7 @@ function __ks_v8_revalidate_slot(slot) {
   return mask >>> 0;
 }
 // Zero-probe scalar dirty writeback for up to 8 own writable data leases.
-function __ks_v8_flush_dirty_batch(count) {
+function __ksFlushDirtyBatchInner(count) {
   count = count >>> 0;
   const pb = __ksPlanBufIndex();
   if (pb < 0) return 0;
@@ -5886,6 +5909,15 @@ function __ks_v8_flush_dirty_batch(count) {
   } catch (e) {
     return __ksThrowSet(e);
   }
+}
+function __ks_v8_flush_dirty_batch(count) {
+  return __ksFlushDirtyBatchInner(count);
+}
+// Flushes packed dirty scalar writes, then reads in the same crossing.
+function __ks_v8_get_id_direct_flush(slot, keyId, dirtyCount) {
+  __ksFlushDirtyBatchInner(dirtyCount);
+  __ksHostVal = undefined;
+  return __ks_v8_get_id_direct(slot, keyId);
 }
 function __ks_v8_get_idx(slot, idx) {
   slot = slot >>> 0;
@@ -6822,8 +6854,16 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
           return __ksNaN;
         }
         if (r === __ksLastStr) {
+          const id = __ksLastStrId;
           __ksHostVal = undefined;
-          __ksWriteHostMeta(13, __ksLastStrId);
+          if (id <= 1024) {
+            const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+            const mem = getUint32ArrayMemory0();
+            mem[idx] = 13;
+            mem[idx + 1] = id;
+            return __ksNaN;
+          }
+          __ksWriteHostMeta(13, id);
           return __ksNaN;
         }
         const id = __ksStrToId.get(r);
@@ -6831,9 +6871,24 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
           __ksLastStr = r;
           __ksLastStrId = id;
           __ksHostVal = undefined;
+          if (id <= 1024) {
+            const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+            const mem = getUint32ArrayMemory0();
+            mem[idx] = 13;
+            mem[idx + 1] = id;
+            return __ksNaN;
+          }
           __ksWriteHostMeta(13, id);
           return __ksNaN;
         }
+      }
+      if (r === undefined) {
+        __ksHostVal = undefined;
+        const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+        const mem = getUint32ArrayMemory0();
+        mem[idx] = 0;
+        mem[idx + 1] = 0;
+        return __ksNaN;
       }
       return __ksHostRet(r);
     }
@@ -6852,6 +6907,14 @@ function __ks_v8_call_method_s1(slot, keyId, t0, n0) {
     if (typeof r === "number" && r === r) {
       __ksHostVal = undefined;
       return r;
+    }
+    if (r === undefined) {
+      __ksHostVal = undefined;
+      const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+      const mem = getUint32ArrayMemory0();
+      mem[idx] = 0;
+      mem[idx + 1] = 0;
+      return __ksNaN;
     }
     return __ksHostRet(r);
   } catch (e) {
@@ -6879,9 +6942,44 @@ function __ks_v8_call_method_s2(slot, keyId, tags, n0, n1) {
         __ksHostVal = undefined;
         return r;
       }
+      if (typeof r === "string") {
+        if (r.length !== 0) {
+          if (r === __ksLastStr) {
+            const id = __ksLastStrId;
+            __ksHostVal = undefined;
+            if (id <= 1024) {
+              const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+              const mem = getUint32ArrayMemory0();
+              mem[idx] = 13;
+              mem[idx + 1] = id;
+              return __ksNaN;
+            }
+            __ksWriteHostMeta(13, id);
+            return __ksNaN;
+          }
+          const id = __ksStrToId.get(r);
+          if (id !== undefined) {
+            __ksLastStr = r;
+            __ksLastStrId = id;
+            __ksHostVal = undefined;
+            if (id <= 1024) {
+              const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+              const mem = getUint32ArrayMemory0();
+              mem[idx] = 13;
+              mem[idx + 1] = id;
+              return __ksNaN;
+            }
+            __ksWriteHostMeta(13, id);
+            return __ksNaN;
+          }
+        }
+      }
       if (r === undefined) {
         __ksHostVal = undefined;
-        __ksWriteHostMeta(0, 0);
+        const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+        const mem = getUint32ArrayMemory0();
+        mem[idx] = 0;
+        mem[idx + 1] = 0;
         return __ksNaN;
       }
       return __ksHostRet(r);
@@ -6916,6 +7014,14 @@ function __ks_v8_call_method_s2(slot, keyId, tags, n0, n1) {
     if (typeof r === "number" && r === r) {
       __ksHostVal = undefined;
       return r;
+    }
+    if (r === undefined) {
+      __ksHostVal = undefined;
+      const idx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
+      const mem = getUint32ArrayMemory0();
+      mem[idx] = 0;
+      mem[idx + 1] = 0;
+      return __ksNaN;
     }
     return __ksHostRet(r);
   } catch (e) {
@@ -10597,6 +10703,7 @@ console.log("[build-wasm] post-pass: direct Boa bridge imports");
     const names = [
       "__ks_v8_get_id",
       "__ks_v8_get_id_direct",
+      "__ks_v8_get_id_direct_flush",
       "__ks_v8_get_id_lease",
       "__ks_v8_probe_fn_plan",
       "__ks_v8_revalidate_slot",

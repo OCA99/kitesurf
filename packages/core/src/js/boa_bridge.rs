@@ -831,6 +831,7 @@ const BOA_STATE_STRINGS: u16 = 64;
 const BOA_STATE_ENUM: u16 = 128;
 const BOA_STATE_HAS: u16 = 256;
 const BOA_STATE_INHERITED: u16 = 512;
+const BOA_STATE_PURE_CTOR: u16 = 1024;
 
 thread_local! {
     static BOA_TO_V8_STATE: Cell<u16> = const { Cell::new(0) };
@@ -1312,6 +1313,49 @@ pub(crate) fn invalidate_proto_cache() {
     invalidate_has_leases();
 }
 
+fn pack_dirty_batch(batch: &[(u32, u32, LeaseVal)]) {
+    for (i, &(slot, key, val)) in batch.iter().enumerate() {
+        let base = i * 5;
+        plan_buf_put(base, slot);
+        plan_buf_put(base + 1, key);
+        plan_buf_put(base + 2, u32::from(val.tag));
+        if val.tag == LV_STR {
+            plan_buf_put(base + 3, val.bits as u32);
+            plan_buf_put(base + 4, 0);
+        } else if val.tag == LV_NUM {
+            plan_buf_put(base + 3, val.bits as u32);
+            plan_buf_put(base + 4, (val.bits >> 32) as u32);
+        } else {
+            plan_buf_put(base + 3, 0);
+            plan_buf_put(base + 4, 0);
+        }
+    }
+}
+
+// Packs dirty scalar writes for a direct get to flush in the same V8 crossing.
+fn try_pack_dirty_batch_for_direct() -> Option<u32> {
+    const BATCH_CAP: usize = 8;
+    let state = boa_state();
+    if state & BOA_STATE_DIRTY == 0
+        || state & (BOA_STATE_STRINGS | BOA_STATE_IDX) != 0
+        || lease_state() != 0
+    {
+        return None;
+    }
+    let mut batch = [(0u32, 0u32, LeaseVal {
+        tag: 0,
+        aux: 0,
+        bits: 0,
+    }); BATCH_CAP];
+    let count = PROP_LEASES.with(|cell| cell.borrow_mut().take_dirty_batch(&mut batch))?;
+    BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_DIRTY));
+    if count == 0 {
+        return None;
+    }
+    pack_dirty_batch(&batch[..count]);
+    Some(count as u32)
+}
+
 #[cold]
 #[inline(never)]
 fn flush_boa_to_v8_leases_slow(invalidate: bool) {
@@ -1324,22 +1368,7 @@ fn flush_boa_to_v8_leases_slow(invalidate: bool) {
     if let Some(count) = batch_len {
         if count > 0 {
             let any_proto = batch[..count].iter().any(|&(slot, _, _)| slot_is_proto(slot));
-            for (i, &(slot, key, val)) in batch[..count].iter().enumerate() {
-                let base = i * 5;
-                plan_buf_put(base, slot);
-                plan_buf_put(base + 1, key);
-                plan_buf_put(base + 2, u32::from(val.tag));
-                if val.tag == LV_STR {
-                    plan_buf_put(base + 3, val.bits as u32);
-                    plan_buf_put(base + 4, 0);
-                } else if val.tag == LV_NUM {
-                    plan_buf_put(base + 3, val.bits as u32);
-                    plan_buf_put(base + 4, (val.bits >> 32) as u32);
-                } else {
-                    plan_buf_put(base + 3, 0);
-                    plan_buf_put(base + 4, 0);
-                }
-            }
+            pack_dirty_batch(&batch[..count]);
             let saved_flags = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed);
             let res = __ks_v8_flush_dirty_batch(count as u32);
             BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved_flags, Ordering::Relaxed);
@@ -1911,7 +1940,13 @@ fn prop_lease_try_negative(
             prop_lease_mark_negative_plan_rejected(slot, key_id);
         }
     }
-    let r = with_v8(ctx, || __ks_v8_get_id_direct(slot, key_id));
+    let r = if let Some(dirty_count) = try_pack_dirty_batch_for_direct() {
+        with_v8(ctx, || {
+            __ks_v8_get_id_direct_flush(slot, key_id, dirty_count)
+        })
+    } else {
+        with_v8(ctx, || __ks_v8_get_id_direct(slot, key_id))
+    };
     if !r.is_nan() {
         maybe_drain_v8_releases();
         return Ok(Some(BoaValue::from(r)));
@@ -2259,6 +2294,7 @@ thread_local! {
         const { Cell::new(ConstructMethodHint::EMPTY) };
     static V8_CTOR_METHOD_REJECTED: RefCell<[(u32, u32); 16]> =
         const { RefCell::new([(0, 0); 16]) };
+    static V8_CTOR_METHOD_REJECTED_LIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 const LAZY_V8_HANDLE_BIT: u64 = 1u64 << 62;
@@ -2340,7 +2376,6 @@ impl LazyV8Table {
 thread_local! {
     static V8_PURE_CTOR_CACHE: RefCell<[Option<PureCtorCacheEntry>; PURE_CTOR_CACHE_SLOTS]> =
         const { RefCell::new([const { None }; PURE_CTOR_CACHE_SLOTS]) };
-    static V8_PURE_CTOR_LIVE: Cell<bool> = const { Cell::new(false) };
     static V8_PURE_CTOR_NEXT: Cell<usize> = const { Cell::new(0) };
     static LAZY_V8_INSTANCES: RefCell<LazyV8Table> =
         const { RefCell::new(LazyV8Table::new()) };
@@ -2357,21 +2392,22 @@ fn clear_v8_pure_ctor_cache() {
             *entry = None;
         }
     });
-    V8_PURE_CTOR_LIVE.with(|c| c.set(false));
+    BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_PURE_CTOR));
 }
 
 fn clear_v8_pure_ctor_slot(ctor_slot: u32) {
-    V8_PURE_CTOR_CACHE.with(|cell| {
+    let empty = V8_PURE_CTOR_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         for entry in cache.iter_mut() {
             if entry.as_ref().is_some_and(|e| e.ctor_slot == ctor_slot) {
                 *entry = None;
             }
         }
-        if !cache.iter().any(Option::is_some) {
-            V8_PURE_CTOR_LIVE.with(|c| c.set(false));
-        }
+        !cache.iter().any(Option::is_some)
     });
+    if empty {
+        BOA_TO_V8_STATE.with(|c| c.set(c.get() & !BOA_STATE_PURE_CTOR));
+    }
 }
 
 fn store_v8_pure_ctor_entry(entry: PureCtorCacheEntry) {
@@ -2396,11 +2432,11 @@ fn store_v8_pure_ctor_entry(entry: PureCtorCacheEntry) {
         });
         cache[idx] = Some(entry);
     });
-    V8_PURE_CTOR_LIVE.with(|c| c.set(true));
+    BOA_TO_V8_STATE.with(|c| c.set(c.get() | BOA_STATE_PURE_CTOR));
 }
 
 fn update_pure_ctor_cache_hint(ctor_slot: u32, key_id: u32, plan_id: u8) {
-    if plan_id == 0 || key_id == 0 || !V8_PURE_CTOR_LIVE.with(Cell::get) {
+    if plan_id == 0 || key_id == 0 || boa_state() & BOA_STATE_PURE_CTOR == 0 {
         return;
     }
     V8_PURE_CTOR_CACHE.with(|cell| {
@@ -2434,6 +2470,9 @@ fn v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) -> bool {
     if key_id == 0 {
         return true;
     }
+    if !V8_CTOR_METHOD_REJECTED_LIVE.with(Cell::get) {
+        return false;
+    }
     V8_CTOR_METHOD_REJECTED.with(|cell| {
         cell.borrow()
             .iter()
@@ -2466,6 +2505,7 @@ fn record_v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) {
         };
         rejected[idx] = (ctor_slot, key_id);
     });
+    V8_CTOR_METHOD_REJECTED_LIVE.with(|c| c.set(true));
 }
 
 #[inline]
@@ -2486,14 +2526,22 @@ fn v8_plan_clear_slot(slot: u32) {
             c.set(h);
         }
     });
-    V8_CTOR_METHOD_REJECTED.with(|cell| {
-        let mut rejected = cell.borrow_mut();
-        for entry in rejected.iter_mut() {
-            if entry.0 == slot {
-                *entry = (0, 0);
+    if V8_CTOR_METHOD_REJECTED_LIVE.with(Cell::get) {
+        let mut any = false;
+        V8_CTOR_METHOD_REJECTED.with(|cell| {
+            let mut rejected = cell.borrow_mut();
+            for entry in rejected.iter_mut() {
+                if entry.0 == slot {
+                    *entry = (0, 0);
+                } else if entry.0 != 0 {
+                    any = true;
+                }
             }
+        });
+        if !any {
+            V8_CTOR_METHOD_REJECTED_LIVE.with(|c| c.set(false));
         }
-    });
+    }
     clear_instanceof_cache_slot(slot);
     if !V8_PLAN_ANY_BOUND.with(Cell::get) {
         return;
@@ -2525,14 +2573,22 @@ fn v8_plan_clear_key(key_id: u32) {
             c.set(h);
         }
     });
-    V8_CTOR_METHOD_REJECTED.with(|cell| {
-        let mut rejected = cell.borrow_mut();
-        for entry in rejected.iter_mut() {
-            if entry.1 == key_id {
-                *entry = (0, 0);
+    if V8_CTOR_METHOD_REJECTED_LIVE.with(Cell::get) {
+        let mut any = false;
+        V8_CTOR_METHOD_REJECTED.with(|cell| {
+            let mut rejected = cell.borrow_mut();
+            for entry in rejected.iter_mut() {
+                if entry.1 == key_id {
+                    *entry = (0, 0);
+                } else if entry.0 != 0 {
+                    any = true;
+                }
             }
+        });
+        if !any {
+            V8_CTOR_METHOD_REJECTED_LIVE.with(|c| c.set(false));
         }
-    });
+    }
     if key_id == SPECIAL_PROTOTYPE_KEY_ID.with(Cell::get) {
         invalidate_proto_cache();
     }
@@ -3771,9 +3827,6 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
         } else if for_in_after || (post & BOA_STATE_ENUM != 0) {
             bump_for_in_epoch();
         }
-        if V8_PURE_CTOR_LIVE.with(Cell::get) {
-            bump_v8_ctor_cache_epoch();
-        }
         return r;
     }
     let non_live = state & !(BOA_STATE_LIVE | BOA_STATE_NEG);
@@ -3791,7 +3844,7 @@ pub(crate) fn with_v8<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     } else {
         bump_for_in(post);
     }
-    if V8_PURE_CTOR_LIVE.with(Cell::get) {
+    if boa_state() & BOA_STATE_PURE_CTOR != 0 {
         bump_v8_ctor_cache_epoch();
     }
     r
@@ -3813,10 +3866,11 @@ fn with_v8_flag<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> (R, bool) {
     }
     let ran = BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed) != 0;
     BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].store(saved, Ordering::Relaxed);
-    if ran {
+    if ran && boa_state() & BOA_STATE_PURE_CTOR != 0 {
         bump_v8_ctor_cache_epoch();
     }
-    if ran || lease_dirty_pending() {
+    let lease = lease_state();
+    if (ran && lease != 0) || lease & V8_LEASE_DIRTY != 0 {
         flush_pending_and_bump_epoch();
     }
     (r, ran)
@@ -5370,6 +5424,11 @@ fn lazy_v8_id_slots(target: &JsObject) -> Option<u32> {
         return None;
     }
     Some((handle & !LAZY_V8_HANDLE_BIT) as u32)
+}
+
+#[inline]
+fn read_v8_handle_raw_slots(target: &JsObject) -> Option<u64> {
+    target.downcast_ref::<KsV8Release>().map(|r| r.handle.get())
 }
 
 #[inline]
@@ -9457,22 +9516,30 @@ fn host_trap_get_named_direct(
     cached_key_id: &Cell<u32>,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    if let Some(lazy_id) = lazy_v8_id_slots(target) {
-        let mut key_id = cached_key_id.get();
-        if key_id == 0 {
-            if let Some(id) = resolve_boa_key_id(key_js) {
-                cached_key_id.set(id);
-                key_id = id;
+    let raw = read_v8_handle_raw_slots(target);
+    if let Some(raw) = raw {
+        if raw & LAZY_V8_HANDLE_BIT != 0 {
+            let lazy_id = (raw & !LAZY_V8_HANDLE_BIT) as u32;
+            let mut key_id = cached_key_id.get();
+            if key_id == 0 {
+                if let Some(id) = resolve_boa_key_id(key_js) {
+                    cached_key_id.set(id);
+                    key_id = id;
+                }
             }
-        }
-        if key_id != 0 {
-            if let Some(v) = lazy_v8_try_get(lazy_id, key_id) {
-                return Ok(v);
+            if key_id != 0 {
+                if let Some(v) = lazy_v8_try_get(lazy_id, key_id) {
+                    return Ok(v);
+                }
             }
         }
     }
-    let Some(handle) = read_v8_handle(target, ctx) else {
-        return Ok(BoaValue::undefined());
+    let handle = match raw {
+        Some(raw) if raw & LAZY_V8_HANDLE_BIT == 0 => raw,
+        _ => match read_v8_handle(target, ctx) {
+            Some(handle) => handle,
+            None => return Ok(BoaValue::undefined()),
+        },
     };
     if dom_fastpath::has_brands() {
         let mut ascii_buf = [0u8; 24];
@@ -11014,7 +11081,7 @@ fn try_construct_lazy_v8_pure(
     args: &[BoaValue],
     ctx: &mut Context,
 ) -> Option<JsObject> {
-    if !V8_PURE_CTOR_LIVE.with(Cell::get) {
+    if boa_state() & BOA_STATE_PURE_CTOR == 0 {
         return None;
     }
     let epoch = V8_CTOR_CACHE_EPOCH.with(Cell::get);
@@ -11701,11 +11768,15 @@ fn host_trap_set_named_pure(
     if key_id == 0 {
         return None;
     }
-    if let Some(lazy_id) = lazy_v8_id_slots(target) {
-        let Some(n) = value.as_number() else {
-            return None;
-        };
-        return lazy_v8_try_set(lazy_id, key_id, n);
+    let raw = read_v8_handle_raw_slots(target);
+    if let Some(raw) = raw {
+        if raw & LAZY_V8_HANDLE_BIT != 0 {
+            let lazy_id = (raw & !LAZY_V8_HANDLE_BIT) as u32;
+            let Some(n) = value.as_number() else {
+                return None;
+            };
+            return lazy_v8_try_set(lazy_id, key_id, n);
+        }
     }
     if V8_RELEASE_PENDING.with(Cell::get) {
         return None;
@@ -11725,7 +11796,11 @@ fn host_trap_set_named_pure(
     } else {
         return None;
     };
-    let slot = lease_slot(read_v8_handle_slots(target)?)?;
+    let handle = match raw {
+        Some(raw) => raw,
+        None => read_v8_handle_slots(target)?,
+    };
+    let slot = lease_slot(handle)?;
     let epoch = boa_to_v8_epoch();
     if epoch == 0 {
         return None;
@@ -11798,17 +11873,25 @@ fn host_trap_set_named_direct(
             key_id = id;
         }
     }
-    if let Some(lazy_id) = lazy_v8_id_slots(target) {
-        if key_id != 0 {
-            if let Some(n) = value.as_number() {
-                if let Some(res) = lazy_v8_try_set(lazy_id, key_id, n) {
-                    return Ok(res);
+    let raw = read_v8_handle_raw_slots(target);
+    if let Some(raw) = raw {
+        if raw & LAZY_V8_HANDLE_BIT != 0 {
+            let lazy_id = (raw & !LAZY_V8_HANDLE_BIT) as u32;
+            if key_id != 0 {
+                if let Some(n) = value.as_number() {
+                    if let Some(res) = lazy_v8_try_set(lazy_id, key_id, n) {
+                        return Ok(res);
+                    }
                 }
             }
         }
     }
-    let Some(handle) = read_v8_handle(target, ctx) else {
-        return Ok(false);
+    let handle = match raw {
+        Some(raw) if raw & LAZY_V8_HANDLE_BIT == 0 => raw,
+        _ => match read_v8_handle(target, ctx) {
+            Some(handle) => handle,
+            None => return Ok(false),
+        },
     };
     maybe_drain_v8_releases();
     let mut checked_lease = false;
@@ -11838,7 +11921,6 @@ fn host_trap_set_named_direct(
                 ) {
                     return res.map(|_| true);
                 }
-                v8_plan_clear_key(key_id);
                 if let Some(s) = value.as_string() {
                     if let Some(id) = boa_string_intern_id(&s) {
                         let (res, ran) = with_v8_flag(ctx, || {
@@ -15382,6 +15464,7 @@ extern "C" {
     fn __ks_v8_get_id(slot: u32, key_id: u32) -> f64;
 
     fn __ks_v8_get_id_direct(slot: u32, key_id: u32) -> f64;
+    fn __ks_v8_get_id_direct_flush(slot: u32, key_id: u32, dirty_count: u32) -> f64;
 
     fn __ks_v8_get_id_lease(slot: u32, key_id: u32, allow_fallback: u32) -> f64;
 

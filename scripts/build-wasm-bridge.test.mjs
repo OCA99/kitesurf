@@ -78,6 +78,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_bridge_set_fr",
     "__ks_v8_get_id",
     "__ks_v8_get_id_direct",
+    "__ks_v8_get_id_direct_flush",
     "__ks_v8_get_id_lease",
     "__ks_v8_probe_fn_plan",
     "__ks_v8_revalidate_slot",
@@ -8862,6 +8863,57 @@ function writeDirtyBatch(state, entries) {
   }
   return base;
 }
+
+test("direct get flush writes dirty scalars before the read and discards a dirty throw", () => {
+  const { env, state } = loadPlanEnv();
+  const object = {};
+  Object.defineProperty(object, "sum", {
+    configurable: true,
+    get() {
+      return this.x * 2;
+    },
+  });
+  env.__ks_v8_mirror_set(1, object);
+  env.__ks_v8_key_set(1, "x");
+  env.__ks_v8_key_set(2, "sum");
+  writeDirtyBatch(state, [{ slot: 1, key: 1, tag: 4, value: 21 }]);
+  assert.equal(env.__ks_v8_get_id_direct_flush(1, 2, 1), 42);
+  assert.equal(object.x, 21);
+  assert.equal(env.__ks_host_take_val(), undefined);
+
+  const boom = new Error("dirty set");
+  const thrower = {};
+  const target = {};
+  const resultObj = { fresh: true };
+  env.__ks_v8_mirror_set(2, thrower);
+  env.__ks_v8_mirror_set(3, target);
+  env.__ks_v8_key_set(3, "bad");
+  env.__ks_v8_key_set(4, "ok");
+  env.__ks_v8_key_set(5, "value");
+  let setCalls = 0;
+  Object.defineProperty(thrower, "bad", {
+    configurable: true,
+    set() {
+      setCalls += 1;
+      throw boom;
+    },
+  });
+  target.ok = 5;
+  Object.defineProperty(target, "value", {
+    configurable: true,
+    get() {
+      return resultObj;
+    },
+  });
+  writeDirtyBatch(state, [{ slot: 2, key: 3, tag: 4, value: 3 }]);
+  assert.equal(env.__ks_v8_get_id_direct_flush(3, 4, 1), 5);
+  assert.equal(setCalls, 1);
+  assert.equal(env.__ks_host_take_val(), undefined);
+  writeDirtyBatch(state, [{ slot: 2, key: 3, tag: 4, value: 4 }]);
+  assert.ok(Number.isNaN(env.__ks_v8_get_id_direct_flush(3, 5, 1)));
+  assert.equal(setCalls, 2);
+  assert.equal(env.__ks_host_take_val(), resultObj);
+});
 
 test("v8 dirty batch flushes scalars and reports write failures and throws", () => {
   const { env, state } = loadPlanEnv();
