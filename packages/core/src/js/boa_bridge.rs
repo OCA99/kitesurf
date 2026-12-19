@@ -1118,18 +1118,26 @@ fn flush_boa_to_v8_leases_slow(invalidate: bool) {
             } else if res != 1 {
                 clean = false;
             }
+        } else if val.tag == LV_STR {
+            let res = __ks_v8_set_id_direct(
+                slot_id,
+                key_id,
+                ARG_TAG_CACHED_STR,
+                f64::from(val.bits as u32),
+            );
+            if res == 2 {
+                let _ = host_throw_stashed();
+                clean = false;
+            } else if res != 1 {
+                clean = false;
+            }
         } else {
             let (tag, num) = lease_val_set_args(val);
             let res = __ks_v8_set_id(slot_id, key_id, tag, num);
             if res == 2 {
                 let _ = host_throw_stashed();
-                clean = false;
-            } else if val.tag != LV_STR
-                || res != 1
-                || BRIDGE_RET_META[V8_LEASE_FLAGS_WORD].load(Ordering::Relaxed) != 0
-            {
-                clean = false;
             }
+            clean = false;
         }
     }
     let wrote_index = super::index_lease::flush_dirty();
@@ -4366,6 +4374,8 @@ thread_local! {
     static BOA_KEY_NEXT: Cell<u32> = const { Cell::new(1) };
     static BOA_KEY_CACHE: RefCell<[Option<(JsString, u32)>; 32]> =
         RefCell::new(std::array::from_fn(|_| None));
+    static LENGTH_KEY_ID: Cell<u32> = const { Cell::new(0) };
+    static BYTE_LENGTH_KEY_ID: Cell<u32> = const { Cell::new(0) };
 }
 
 // Bounded string-id cache shared with the glue: 1..=512 Rust-owned, 513..=1024 V8-owned.
@@ -4374,6 +4384,7 @@ const STR_ID_TOTAL_CAP: u32 = 1024;
 const STR_ID_MAX_LEN: usize = 256;
 const STR_INTERN_AUTO_MAX_LEN: usize = 256;
 const BOA_STR_ID_CACHE_SLOTS: usize = 64;
+const BOA_STR_ID_MRU_SLOTS: usize = 2;
 
 thread_local! {
     static BOA_STR_TO_ID: RefCell<rustc_hash::FxHashMap<JsString, u32>> =
@@ -4383,6 +4394,9 @@ thread_local! {
     static STR_SEEN_HASHES: RefCell<StrSeenHashes> = const { RefCell::new(StrSeenHashes::new()) };
     static BOA_STR_ID_CACHE: RefCell<[Option<(JsString, u32)>; BOA_STR_ID_CACHE_SLOTS]> =
         const { RefCell::new([const { None }; BOA_STR_ID_CACHE_SLOTS]) };
+    static BOA_STR_ID_MRU: RefCell<[Option<(JsString, u32)>; BOA_STR_ID_MRU_SLOTS]> =
+        const { RefCell::new([const { None }; BOA_STR_ID_MRU_SLOTS]) };
+    static BOA_STR_ID_MRU_NEXT: Cell<usize> = const { Cell::new(0) };
 }
 
 // Cheapest content-independent slot key: length plus first/middle/last unit.
@@ -4422,6 +4436,9 @@ fn cache_boa_str_id(s: &JsString, id: u32) {
     }
     let slot = boa_str_id_slot(s);
     BOA_STR_ID_CACHE.with(|cache| cache.borrow_mut()[slot] = Some((s.clone(), id)));
+    let mru = BOA_STR_ID_MRU_NEXT.with(Cell::get) & (BOA_STR_ID_MRU_SLOTS - 1);
+    BOA_STR_ID_MRU.with(|cache| cache.borrow_mut()[mru] = Some((s.clone(), id)));
+    BOA_STR_ID_MRU_NEXT.with(|next| next.set((mru + 1) & (BOA_STR_ID_MRU_SLOTS - 1)));
 }
 
 fn boa_key_cache_index(key: &JsString) -> usize {
@@ -4490,6 +4507,11 @@ fn resolve_boa_key_id(key: &JsString) -> Option<u32> {
         v[idx] = key.clone();
     });
     BOA_KEY_CACHE.with(|cache| cache.borrow_mut()[slot] = Some((key.clone(), id)));
+    if key.len() == 6 && key == &js_string!("length") {
+        LENGTH_KEY_ID.with(|c| c.set(id));
+    } else if key.len() == 10 && key == &js_string!("byteLength") {
+        BYTE_LENGTH_KEY_ID.with(|c| c.set(id));
+    }
     Some(id)
 }
 
@@ -4544,6 +4566,14 @@ pub(crate) fn bridge_intern_enum_key(len_flag: u32) -> u32 {
 fn boa_string_intern_id(s: &JsString) -> Option<u32> {
     if s.len() > STR_ID_MAX_LEN {
         return None;
+    }
+    if let Some(id) = BOA_STR_ID_MRU.with(|cache| {
+        cache.borrow().iter().find_map(|entry| match entry {
+            Some((cached, id)) if cached == s => Some(*id),
+            _ => None,
+        })
+    }) {
+        return Some(id);
     }
     let slot = boa_str_id_slot(s);
     if let Some(id) = BOA_STR_ID_CACHE.with(|cache| {
@@ -6530,7 +6560,7 @@ fn host_take_weak_boa(slot: u64, ctx: &mut Context) -> BoaValue {
     v8_plain_object_to_boa(v, true, ctx)
 }
 
-#[inline(never)]
+#[inline]
 fn v8_host_ret(
     r: f64,
     key: Option<&JsString>,
@@ -6541,9 +6571,31 @@ fn v8_host_ret(
         return BoaValue::from(r);
     }
     let (tag, handle) = load_host_ret_meta();
-    decode_host_ret(tag, handle, key, recv, ctx)
+    match tag {
+        HOST_TAG_UNDEFINED => BoaValue::undefined(),
+        HOST_TAG_NULL => BoaValue::null(),
+        HOST_TAG_FALSE => BoaValue::from(false),
+        HOST_TAG_TRUE => BoaValue::from(true),
+        HOST_TAG_CACHED_STR => {
+            let id = handle as u32;
+            if let Some(s) = cached_boa_string(id) {
+                BoaValue::from(s)
+            } else {
+                host_take_cached_string(id)
+            }
+        }
+        HOST_TAG_WEAK_BOA if !CC_ACTIVE.with(Cell::get) => {
+            if let Some(o) = weak_boa_get(handle) {
+                o.into()
+            } else {
+                host_take_weak_boa(handle, ctx)
+            }
+        }
+        _ => decode_host_ret(tag, handle, key, recv, ctx),
+    }
 }
 
+#[cold]
 #[inline(never)]
 fn decode_host_ret(
     tag: u32,
@@ -6599,15 +6651,18 @@ fn boa_proxy_slot_tagged(slot: u64, live: JsValue) -> (u32, f64, JsValue) {
 
 #[inline(never)]
 fn classify_boa_object(o: &JsObject, ctx: &mut Context) -> (u32, f64, JsValue, u64) {
-    if let Some(n) = bridged_v8_handle(o, ctx) {
-        if let Some(slot) = fast_v8_slot(n) {
-            return (ARG_TAG_V8_SLOT, f64::from(slot), JsValue::UNDEFINED, 0);
+    let is_proxy = o.is::<BoaProxy>();
+    if is_proxy {
+        if let Some(n) = bridged_v8_handle(o, ctx) {
+            if let Some(slot) = fast_v8_slot(n) {
+                return (ARG_TAG_V8_SLOT, f64::from(slot), JsValue::UNDEFINED, 0);
+            }
+            return (ARG_TAG_JSVAL, 0.0, get_v8(n), 0);
         }
-        return (ARG_TAG_JSVAL, 0.0, get_v8(n), 0);
     }
     if weak_available() {
         // A BoaProxy is not ordinary, so prehydrate never reads its pin; skip the pin map.
-        if o.is::<BoaProxy>() {
+        if is_proxy {
             if let Some(slot) = boa_v8_slot_only(o, ctx) {
                 if slot <= u64::from(u32::MAX) {
                     return (ARG_TAG_BOA_PROXY_SLOT, slot as f64, JsValue::UNDEFINED, 0);
@@ -6685,10 +6740,7 @@ fn encode_prehydrate_value(v: &BoaValue, flag: u32) -> Option<(u32, u32, u32)> {
         JsVariant::Null => Some((1 | flag, 0, 0)),
         JsVariant::Boolean(false) => Some((2 | flag, 0, 0)),
         JsVariant::Boolean(true) => Some((3 | flag, 0, 0)),
-        JsVariant::Integer32(i) => {
-            let bits = f64::from(i).to_bits();
-            Some((4 | flag, bits as u32, (bits >> 32) as u32))
-        }
+        JsVariant::Integer32(n) => Some((flag | 6, n as u32, 0)),
         JsVariant::Float64(r) => {
             let bits = r.to_bits();
             Some((4 | flag, bits as u32, (bits >> 32) as u32))
@@ -6732,7 +6784,6 @@ impl PrehydrateProp {
     };
 }
 
-#[derive(Clone, Copy)]
 struct PrehydrateLayout {
     shape_addr: usize,
     shape_ver: u32,
@@ -6749,7 +6800,7 @@ struct PrehydrateLayoutCache {
 impl PrehydrateLayoutCache {
     const fn new() -> Self {
         Self {
-            slots: [None; PREHYDRATE_LAYOUT_SLOTS],
+            slots: [const { None }; PREHYDRATE_LAYOUT_SLOTS],
             next: 0,
         }
     }
@@ -6858,7 +6909,7 @@ fn try_prehydrate_boa_arg(arg: &BoaValue, pin: u64, ctx: &mut Context) -> bool {
     let Ok(keys) = object.own_property_keys(ctx) else {
         return false;
     };
-    let mut props = [PrehydrateProp::EMPTY; PREHYDRATE_LAYOUT_MAX];
+    let mut props = [const { PrehydrateProp::EMPTY }; PREHYDRATE_LAYOUT_MAX];
     let mut cacheable = shape_id.is_some();
     for key in keys {
         let PropertyKey::String(key_js) = &key else {
@@ -6946,8 +6997,12 @@ fn prehydrate_call_args(args: &[BoaValue], pins: &[u64], ctx: &mut Context) -> b
     if !warm || BRIDGE_PREHYDRATE[0].load(Ordering::Relaxed) != 0 {
         return false;
     }
-    flush_pending_and_bump_epoch_chaperoned(ctx);
-    flush_boa_to_v8_leases();
+    if lease_state() != 0 {
+        flush_pending_and_bump_epoch_chaperoned(ctx);
+    }
+    if boa_state() & BOA_STATE_DIRTY != 0 {
+        flush_boa_to_v8_leases();
+    }
     for (arg, &pin) in args.iter().zip(pins.iter()) {
         if pin != 0 && (!cold || !prehydrate_pin_cold(pin)) && try_prehydrate_boa_arg(arg, pin, ctx)
         {
@@ -7565,7 +7620,9 @@ fn host_trap_get_named_direct(
     cached_key_id: &Cell<u32>,
     ctx: &mut Context,
 ) -> JsResult<BoaValue> {
-    let Some(handle) = read_v8_handle(target, ctx) else {
+    let Some(handle) = read_v8_handle_slots(target)
+        .or_else(|| read_v8_handle_slow(target, ctx))
+    else {
         return Ok(BoaValue::undefined());
     };
     if dom_fastpath::has_brands() {
@@ -7576,8 +7633,6 @@ fn host_trap_get_named_direct(
             }
         }
     }
-    let is_length = key_js.len() == 6 && key_js == &js_string!("length");
-    let is_byte_length = key_js.len() == 10 && key_js == &js_string!("byteLength");
     let mut key_id = cached_key_id.get();
     if key_id == 0 {
         if let Some(id) = resolve_boa_key_id(key_js) {
@@ -7585,6 +7640,16 @@ fn host_trap_get_named_direct(
             key_id = id;
         }
     }
+    let (is_length, is_byte_length) = if key_id != 0 {
+        let length_id = LENGTH_KEY_ID.with(Cell::get);
+        let byte_length_id = BYTE_LENGTH_KEY_ID.with(Cell::get);
+        (key_id == length_id, key_id == byte_length_id)
+    } else {
+        (
+            key_js.len() == 6 && key_js == &js_string!("length"),
+            key_js.len() == 10 && key_js == &js_string!("byteLength"),
+        )
+    };
     let mut checked_lease = false;
     if key_id != 0 && !is_length && !is_byte_length {
         if let Some(slot) = lease_slot(handle) {
@@ -8842,8 +8907,8 @@ fn host_trap_construct(
                 let outcome = BRIDGE_RET_META[V8_CONSTRUCT_WORD].load(Ordering::Relaxed);
                 BRIDGE_RET_META[V8_CONSTRUCT_WORD].store(0, Ordering::Relaxed);
                 match outcome {
-                    1 if v.is_object() => {
-                        if !V8.with(|t| t.borrow_mut().fill(pre_handle, v.clone())) {
+                    1 => {
+                        if !V8.with(|t| t.borrow_mut().fill(pre_handle, v)) {
                             cancel_construct_reservation(pre_handle, pre_weak);
                             return Err(trap_construct_error("construct: pin reservation lost"));
                         }
@@ -11793,6 +11858,7 @@ enum BorrowedSmallPlan {
     },
     ThisMiss,
     PlanMiss,
+    NotCallable,
 }
 
 #[inline]
@@ -11802,6 +11868,9 @@ fn borrowed_small_plan(
     ctx: &mut Context,
     keys: &mut [Option<JsString>; 2],
 ) -> BorrowedSmallPlan {
+    if !jsfn.is_callable() {
+        return BorrowedSmallPlan::NotCallable;
+    }
     match jsfn.ks_try_call_small_scalar_plan_lazy_this(args, ctx, |_| None, keys) {
         SmallCallOutcome::Hit {
             value,
@@ -11820,6 +11889,16 @@ fn borrowed_small_plan(
 #[inline]
 fn small_scalar_callable(handle: u64) -> bool {
     with_boa_ref(handle, |jsfn| jsfn.is_callable()).unwrap_or(false)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_scalar_arg_miss(fn_handle: u64) -> f64 {
+    if small_scalar_callable(fn_handle) {
+        store_v8_ret_meta(V8_RET_SCALAR_MISS, 0)
+    } else {
+        finish_tramp_undefined()
+    }
 }
 
 // Runs the small plan under a shared `BOA` borrow, dropping it before mutation or fallback.
@@ -11844,6 +11923,7 @@ fn finish_bridge_scalar_plan(
                 scoped,
             },
             BorrowedSmallPlan::ThisMiss => BorrowedSmallPlan::ThisMiss,
+            BorrowedSmallPlan::NotCallable => BorrowedSmallPlan::NotCallable,
             BorrowedSmallPlan::PlanMiss => {
                 miss_jsfn = Some(jsfn.clone());
                 BorrowedSmallPlan::PlanMiss
@@ -11888,7 +11968,124 @@ fn finish_bridge_scalar_plan(
             };
             finish_scalar_boa_call(&jsfn, &this, args, ctx)
         }
-        None => finish_tramp_undefined(),
+        Some(BorrowedSmallPlan::NotCallable) | None => finish_tramp_undefined(),
+    }
+}
+
+enum MethodPlanOutcome {
+    Hit {
+        value: BoaValue,
+        mutated: bool,
+        scoped: bool,
+    },
+    PlanMiss {
+        jsfn: JsObject,
+        direct_this: Option<BoaValue>,
+    },
+    ThisMiss,
+    NotCallable,
+}
+
+// One BOA borrow resolves the callee, receiver and small plan; the borrow drops before
+// mutation or fallback. Receiver resolution mirrors `method_receiver_scalar`.
+#[inline(never)]
+fn finish_bridge_method_plan(
+    fn_handle: u64,
+    recv_handle: u64,
+    this_tag: u32,
+    this_num: f64,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> f64 {
+    let mut keys: [Option<JsString>; 2] = [None, None];
+    let boa_this_handle = if this_tag == V8_KIND_UNDEFINED {
+        Some(recv_handle)
+    } else if this_tag == V8_KIND_OUR_BOA {
+        Some(this_num as u64)
+    } else {
+        None
+    };
+    if HAS_WEAK_BOA.with(Cell::get) {
+        cc_touch_pin(fn_handle);
+        if let Some(th) = boa_this_handle {
+            cc_touch_pin(th);
+        }
+    }
+    let outcome = BOA.with(|cell| {
+        let slab = cell.borrow();
+        let Some(jsfn) = slab.get_ref(fn_handle) else {
+            return MethodPlanOutcome::NotCallable;
+        };
+        if !jsfn.is_callable() {
+            return MethodPlanOutcome::NotCallable;
+        }
+        let direct_this = boa_this_handle
+            .and_then(|h| slab.get(h))
+            .map(BoaValue::from);
+        let plan = jsfn.ks_try_call_small_scalar_plan_lazy_this(
+            args,
+            ctx,
+            |_| direct_this.clone(),
+            &mut keys,
+        );
+        match plan {
+            SmallCallOutcome::Hit {
+                value,
+                mutated,
+                scoped,
+            } => MethodPlanOutcome::Hit {
+                value,
+                mutated,
+                scoped,
+            },
+            SmallCallOutcome::ThisMiss => MethodPlanOutcome::ThisMiss,
+            SmallCallOutcome::PlanMiss => MethodPlanOutcome::PlanMiss {
+                jsfn: jsfn.clone(),
+                direct_this,
+            },
+        }
+    });
+    match outcome {
+        MethodPlanOutcome::Hit {
+            value,
+            mutated,
+            scoped,
+        } => finish_small_plan_hit(value, mutated, scoped, &keys, ctx),
+        MethodPlanOutcome::NotCallable => finish_tramp_undefined(),
+        MethodPlanOutcome::PlanMiss { jsfn, direct_this } => {
+            let this = match this_tag {
+                V8_KIND_UNDEFINED => Some(direct_this.unwrap_or_else(BoaValue::undefined)),
+                V8_KIND_OUR_BOA => direct_this,
+                _ => method_receiver_scalar(this_tag, this_num, recv_handle, ctx),
+            };
+            let Some(this) = this else {
+                return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            };
+            finish_scalar_boa_call(&jsfn, &this, args, ctx)
+        }
+        MethodPlanOutcome::ThisMiss => {
+            let Some(this) = method_receiver_scalar(this_tag, this_num, recv_handle, ctx) else {
+                return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            };
+            let mut hit: Option<(BoaValue, bool, bool)> = None;
+            let mut miss_jsfn: Option<JsObject> = None;
+            let _ = with_boa_ref(fn_handle, |jsfn| {
+                if let Some((value, mutated, scoped)) =
+                    jsfn.ks_try_call_small_scalar_plan_purity(&this, args, ctx, &mut keys)
+                {
+                    hit = Some((value, mutated, scoped));
+                } else {
+                    miss_jsfn = Some(jsfn.clone());
+                }
+            });
+            if let Some((value, mutated, scoped)) = hit {
+                return finish_small_plan_hit(value, mutated, scoped, &keys, ctx);
+            }
+            let Some(jsfn) = miss_jsfn else {
+                return finish_tramp_undefined();
+            };
+            finish_scalar_boa_call(&jsfn, &this, args, ctx)
+        }
     }
 }
 
@@ -12145,8 +12342,8 @@ pub(crate) fn bridge_call_s0(handle: f64, this_tag: u32, this_num: f64) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let fn_handle = handle as u64;
-        if !small_scalar_callable(fn_handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(fn_handle);
         }
         maybe_drain_v8_releases();
         finish_bridge_scalar_plan(
@@ -12180,12 +12377,12 @@ pub(crate) fn bridge_call_s1(handle: f64, tags: u32, this_num: f64, a0_num: f64)
                 OurBoaPlanOutcome::NotCallable => finish_tramp_undefined(),
             };
         }
-        if !small_scalar_callable(fn_handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(fn_handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         finish_bridge_scalar_plan(
             fn_handle,
@@ -12225,15 +12422,15 @@ pub(crate) fn bridge_call_s2(
                 OurBoaPlanOutcome::NotCallable => finish_tramp_undefined(),
             };
         }
-        if !small_scalar_callable(fn_handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(fn_handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         finish_bridge_scalar_plan(
             fn_handle,
@@ -12257,18 +12454,18 @@ pub(crate) fn bridge_call_s3(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let fn_handle = handle as u64;
-        if !small_scalar_callable(fn_handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(fn_handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         let Some(b2) = v8_to_boa_scalar_arg((tags >> 12) & 0xf, a2_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(fn_handle);
         };
         finish_bridge_scalar_plan(
             fn_handle,
@@ -12289,15 +12486,15 @@ fn bridge_call_many_scalar<const N: usize>(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let fn_handle = handle as u64;
-        if !small_scalar_callable(fn_handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(fn_handle);
         }
         maybe_drain_v8_releases();
         let mut args = [const { BoaValue::undefined() }; N];
         for i in 0..N {
             let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * (i + 1))) & 15, nums[i], ctx)
             else {
-                return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+                return finish_scalar_arg_miss(fn_handle);
             };
             args[i] = value;
         }
@@ -12565,14 +12762,16 @@ pub(crate) fn bridge_method_s0(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let handle = fn_handle as u64;
-        if !small_scalar_callable(handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(handle);
         }
         maybe_drain_v8_releases();
-        finish_bridge_scalar_plan(
+        finish_bridge_method_plan(
             handle,
+            recv_handle as u64,
+            this_tag,
+            this_num,
             &[],
-            |ctx| method_receiver_scalar(this_tag, this_num, recv_handle as u64, ctx),
             ctx,
         )
     })
@@ -12590,17 +12789,19 @@ pub(crate) fn bridge_method_s1(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let handle = fn_handle as u64;
-        if !small_scalar_callable(handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
-        finish_bridge_scalar_plan(
+        finish_bridge_method_plan(
             handle,
+            recv_handle as u64,
+            tags & 0xf,
+            this_num,
             &[b0],
-            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
             ctx,
         )
     })
@@ -12619,20 +12820,22 @@ pub(crate) fn bridge_method_s2(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let handle = fn_handle as u64;
-        if !small_scalar_callable(handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
-        finish_bridge_scalar_plan(
+        finish_bridge_method_plan(
             handle,
+            recv_handle as u64,
+            tags & 0xf,
+            this_num,
             &[b0, b1],
-            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
             ctx,
         )
     })
@@ -12652,23 +12855,25 @@ pub(crate) fn bridge_method_s3(
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
         let handle = fn_handle as u64;
-        if !small_scalar_callable(handle) {
-            return finish_tramp_undefined();
+        if HAS_WEAK_BOA.with(Cell::get) {
+            cc_touch_pin(handle);
         }
         maybe_drain_v8_releases();
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
         let Some(b2) = v8_to_boa_scalar_arg((tags >> 12) & 0xf, a2_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            return finish_scalar_arg_miss(handle);
         };
-        finish_bridge_scalar_plan(
+        finish_bridge_method_plan(
             handle,
+            recv_handle as u64,
+            tags & 0xf,
+            this_num,
             &[b0, b1, b2],
-            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
             ctx,
         )
     })
