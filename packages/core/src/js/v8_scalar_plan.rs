@@ -70,6 +70,9 @@ pub(crate) enum V8PlanOp {
     LoadNull {
         dst: u8,
     },
+    LoadUndefined {
+        dst: u8,
+    },
     LoadArg {
         dst: u8,
         arg: u8,
@@ -90,6 +93,31 @@ pub(crate) enum V8PlanOp {
         dst: u8,
         src: u8,
         prop: u8,
+    },
+    LoadDynProp {
+        dst: u8,
+        obj: u8,
+        key: u8,
+    },
+    SetDynProp {
+        obj: u8,
+        key: u8,
+        val: u8,
+    },
+    ToStringPrim {
+        dst: u8,
+        src: u8,
+    },
+    LogicalOrStr {
+        dst: u8,
+        src: u8,
+        lit: u8,
+    },
+    SelectUndef {
+        dst: u8,
+        cond: u8,
+        when_undef: u8,
+        otherwise: u8,
     },
     LoadLength {
         dst: u8,
@@ -150,11 +178,15 @@ pub(crate) struct V8ScalarPlan {
     pub(crate) has_this_write: bool,
     pub(crate) uses_str_slice: bool,
     pub(crate) uses_math_imul: bool,
+    pub(crate) uses_string_ctor: bool,
     pub(crate) has_call_param: bool,
     pub(crate) is_pure_num: bool,
+    pub(crate) brand_method: Option<Box<str>>,
     pub(crate) this_props: Vec<Box<str>>,
     pub(crate) obj_props: Vec<Box<str>>,
+    pub(crate) obj_prop_keys: Vec<PropertyKey>,
     pub(crate) str_lits: Vec<Box<str>>,
+    pub(crate) str_lit_js: Vec<JsString>,
     pub(crate) num_lits: Vec<f64>,
     pub(crate) ops: Vec<V8PlanOp>,
 }
@@ -186,6 +218,41 @@ pub(crate) trait V8PlanHost {
     fn is_host_proxy(&self, obj: &JsObject) -> bool;
     fn str_slice_pristine(&self) -> bool;
     fn math_imul_pristine(&self) -> bool;
+    fn read_proxy_prop(
+        &mut self,
+        obj: &JsObject,
+        prop_idx: usize,
+        prop_name: &str,
+        ctx: &mut Context,
+    ) -> Option<BoaValue> {
+        let _ = (obj, prop_idx, prop_name, ctx);
+        None
+    }
+    fn read_proxy_dyn_prop(
+        &mut self,
+        obj: &JsObject,
+        key: &JsString,
+        ctx: &mut Context,
+    ) -> Option<BoaValue> {
+        let _ = (obj, key, ctx);
+        None
+    }
+    fn write_proxy_dyn_prop(
+        &mut self,
+        obj: &JsObject,
+        key: &JsString,
+        val: BoaValue,
+        ctx: &mut Context,
+    ) -> bool {
+        let _ = (obj, key, val, ctx);
+        false
+    }
+    fn string_ctor_pristine(&self) -> bool {
+        false
+    }
+    fn brand_pristine(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn compile_v8_scalar_plan(src: &str) -> Option<V8ScalarPlan> {
@@ -230,6 +297,9 @@ fn exec_plan_inner<H: V8PlanHost>(
     if plan.uses_math_imul && !host.math_imul_pristine() {
         return Err(V8PlanExec::Bail);
     }
+    if plan.brand_method.is_some() && !host.brand_pristine() {
+        return Err(V8PlanExec::Bail);
+    }
     let mut staged: [Option<BoaValue>; MAX_THIS_PROPS] = std::array::from_fn(|_| None);
     let mut dirty_mask = 0u8;
     let mut side_effect_ran = false;
@@ -239,14 +309,16 @@ fn exec_plan_inner<H: V8PlanHost>(
                 regs[dst as usize] = BoaValue::from(plan.num_lits[lit as usize]);
             }
             V8PlanOp::LoadStr { dst, lit } => {
-                let string = JsString::from(plan.str_lits[lit as usize].as_ref());
-                regs[dst as usize] = BoaValue::from(string);
+                regs[dst as usize] = BoaValue::from(plan.str_lit_js[lit as usize].clone());
             }
             V8PlanOp::LoadBool { dst, val } => {
                 regs[dst as usize] = BoaValue::from(val);
             }
             V8PlanOp::LoadNull { dst } => {
                 regs[dst as usize] = BoaValue::null();
+            }
+            V8PlanOp::LoadUndefined { dst } => {
+                regs[dst as usize] = BoaValue::undefined();
             }
             V8PlanOp::LoadArg { dst, arg } => {
                 let value = args
@@ -296,31 +368,52 @@ fn exec_plan_inner<H: V8PlanHost>(
                 dirty_mask |= 1u8 << idx;
             }
             V8PlanOp::LoadObjProp { dst, src, prop } => {
-                let Some(obj) = regs[src as usize].as_object() else {
-                    return Err(V8PlanExec::Bail);
-                };
-                if !obj.is_ordinary() || host.is_host_proxy(&obj) {
+                let value = exec_load_obj_prop(
+                    &regs[src as usize],
+                    prop as usize,
+                    plan.obj_props[prop as usize].as_ref(),
+                    &plan.obj_prop_keys[prop as usize],
+                    host,
+                    ctx,
+                )?;
+                regs[dst as usize] = value;
+            }
+            V8PlanOp::LoadDynProp { dst, obj, key } => {
+                let value =
+                    exec_load_dyn_prop(&regs[obj as usize], &regs[key as usize], host, ctx)?;
+                regs[dst as usize] = value;
+            }
+            V8PlanOp::SetDynProp { obj, key, val } => {
+                if side_effect_ran || dirty_mask != 0 {
                     return Err(V8PlanExec::Bail);
                 }
-                let key = PropertyKey::from(JsString::from(plan.obj_props[prop as usize].as_ref()));
-                let value = {
-                    let Ok(borrowed) = obj.try_borrow() else {
-                        return Err(V8PlanExec::Bail);
-                    };
-                    let descriptor = borrowed.properties().get(&key);
-                    let value = match descriptor {
-                        Some(descriptor) if descriptor.is_data_descriptor() => {
-                            descriptor.value().cloned()
-                        }
-                        _ => None,
-                    };
-                    drop(borrowed);
-                    value
-                };
-                let Some(value) = value else {
-                    return Err(V8PlanExec::Bail);
-                };
+                let value = regs[val as usize].clone();
+                exec_set_dyn_prop(&regs[obj as usize], &regs[key as usize], value, host, ctx)?;
+                side_effect_ran = true;
+            }
+            V8PlanOp::ToStringPrim { dst, src } => {
+                let value = exec_to_string_prim(&regs[src as usize], host, ctx)?;
                 regs[dst as usize] = value;
+            }
+            V8PlanOp::LogicalOrStr { dst, src, lit } => {
+                regs[dst as usize] = if regs[src as usize].to_boolean() {
+                    regs[src as usize].clone()
+                } else {
+                    BoaValue::from(plan.str_lit_js[lit as usize].clone())
+                };
+            }
+            V8PlanOp::SelectUndef {
+                dst,
+                cond,
+                when_undef,
+                otherwise,
+            } => {
+                let src = if regs[cond as usize].is_undefined() {
+                    when_undef
+                } else {
+                    otherwise
+                };
+                regs[dst as usize] = regs[src as usize].clone();
             }
             V8PlanOp::LoadLength { dst, src } => {
                 let Some(string) = regs[src as usize].as_string() else {
@@ -434,6 +527,108 @@ fn is_plan_primitive(value: &BoaValue) -> bool {
         || value.is_boolean()
         || value.is_number()
         || value.is_string()
+}
+
+fn exec_load_obj_prop<H: V8PlanHost>(
+    value: &BoaValue,
+    prop_idx: usize,
+    prop_name: &str,
+    key: &PropertyKey,
+    host: &mut H,
+    ctx: &mut Context,
+) -> Result<BoaValue, V8PlanExec> {
+    let Some(obj) = value.as_object() else {
+        return Err(V8PlanExec::Bail);
+    };
+    if host.is_host_proxy(&obj) {
+        return host
+            .read_proxy_prop(&obj, prop_idx, prop_name, ctx)
+            .ok_or(V8PlanExec::Bail);
+    }
+    if !obj.is_ordinary() {
+        return Err(V8PlanExec::Bail);
+    }
+    let value = {
+        let Ok(borrowed) = obj.try_borrow() else {
+            return Err(V8PlanExec::Bail);
+        };
+        let descriptor = borrowed.properties().get(key);
+        let value = match descriptor {
+            Some(descriptor) if descriptor.is_data_descriptor() => descriptor.value().cloned(),
+            _ => None,
+        };
+        drop(borrowed);
+        value
+    };
+    value.ok_or(V8PlanExec::Bail)
+}
+
+fn exec_load_dyn_prop<H: V8PlanHost>(
+    obj_value: &BoaValue,
+    key_value: &BoaValue,
+    host: &mut H,
+    ctx: &mut Context,
+) -> Result<BoaValue, V8PlanExec> {
+    let Some(obj) = obj_value.as_object() else {
+        return Err(V8PlanExec::Bail);
+    };
+    if !host.is_host_proxy(&obj) {
+        return Err(V8PlanExec::Bail);
+    }
+    let Some(key) = key_value.as_string() else {
+        return Err(V8PlanExec::Bail);
+    };
+    host.read_proxy_dyn_prop(&obj, &key, ctx)
+        .ok_or(V8PlanExec::Bail)
+}
+
+fn exec_set_dyn_prop<H: V8PlanHost>(
+    obj_value: &BoaValue,
+    key_value: &BoaValue,
+    value: BoaValue,
+    host: &mut H,
+    ctx: &mut Context,
+) -> Result<(), V8PlanExec> {
+    let Some(obj) = obj_value.as_object() else {
+        return Err(V8PlanExec::Bail);
+    };
+    if !host.is_host_proxy(&obj) {
+        return Err(V8PlanExec::Bail);
+    }
+    let Some(key) = key_value.as_string() else {
+        return Err(V8PlanExec::Bail);
+    };
+    if host.write_proxy_dyn_prop(&obj, &key, value, ctx) {
+        Ok(())
+    } else {
+        Err(V8PlanExec::Bail)
+    }
+}
+
+fn exec_to_string_prim<H: V8PlanHost>(
+    value: &BoaValue,
+    host: &H,
+    ctx: &mut Context,
+) -> Result<BoaValue, V8PlanExec> {
+    if !host.string_ctor_pristine() {
+        return Err(V8PlanExec::Bail);
+    }
+    let string = match value.variant() {
+        JsVariant::String(s) => s,
+        JsVariant::Integer32(n) => {
+            let mut buf = [0u8; 16];
+            let start = write_i32_ascii(n, &mut buf);
+            JsString::from(JsStr::latin1(&buf[start as usize..]))
+        }
+        JsVariant::Float64(f) => BoaValue::from(f)
+            .to_string(ctx)
+            .map_err(|_| V8PlanExec::Bail)?,
+        JsVariant::Boolean(b) => JsString::from(if b { "true" } else { "false" }),
+        JsVariant::Null => JsString::from("null"),
+        JsVariant::Undefined => JsString::from("undefined"),
+        _ => return Err(V8PlanExec::Bail),
+    };
+    Ok(BoaValue::from(string))
 }
 
 fn commit_staged_writes<H: V8PlanHost>(
@@ -671,6 +866,8 @@ fn is_pure_ctor_field_plan(plan: &V8ScalarPlan) -> bool {
     plan.is_pure_num
         && !plan.uses_this
         && !plan.has_this_write
+        && !plan.uses_string_ctor
+        && plan.brand_method.is_none()
         && plan.this_props.is_empty()
         && plan.obj_props.is_empty()
         && !plan.uses_str_slice
@@ -1491,16 +1688,26 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
         || plan.obj_props.len() > MAX_OBJ_PROPS
         || plan.str_lits.len() > MAX_STR_LITS
         || plan.num_lits.len() > MAX_NUM_LITS
+        || plan.obj_prop_keys.len() != plan.obj_props.len()
+        || plan.str_lit_js.len() != plan.str_lits.len()
+        || plan
+            .brand_method
+            .as_ref()
+            .is_some_and(|name| name.is_empty())
     {
         return false;
     }
     let regs = plan.reg_count;
     let mut seen_call = false;
     let mut seen_return = false;
-    let mut seen_this = false;
+    let mut seen_this = plan.brand_method.is_some();
     let mut seen_set_this = false;
+    let mut seen_set_dyn = false;
     for op in &plan.ops {
         if seen_return {
+            return false;
+        }
+        if seen_set_dyn && !matches!(op, V8PlanOp::Return { .. } | V8PlanOp::ReturnUndefined) {
             return false;
         }
         match *op {
@@ -1514,7 +1721,9 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
                     return false;
                 }
             }
-            V8PlanOp::LoadBool { dst, .. } | V8PlanOp::LoadNull { dst } => {
+            V8PlanOp::LoadBool { dst, .. }
+            | V8PlanOp::LoadNull { dst }
+            | V8PlanOp::LoadUndefined { dst } => {
                 if dst >= regs {
                     return false;
                 }
@@ -1545,6 +1754,54 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
                     || dst >= regs
                     || src >= regs
                     || usize::from(prop) >= plan.obj_props.len()
+                {
+                    return false;
+                }
+            }
+            V8PlanOp::LoadDynProp { dst, obj, key } => {
+                if seen_call || dst >= regs || obj >= regs || key >= regs {
+                    return false;
+                }
+            }
+            V8PlanOp::SetDynProp { obj, key, val } => {
+                if seen_call
+                    || seen_set_this
+                    || seen_set_dyn
+                    || plan.has_call_param
+                    || plan.has_this_write
+                    || obj >= regs
+                    || key >= regs
+                    || val >= regs
+                {
+                    return false;
+                }
+                seen_set_dyn = true;
+            }
+            V8PlanOp::ToStringPrim { dst, src } => {
+                if seen_call || !plan.uses_string_ctor || dst >= regs || src >= regs {
+                    return false;
+                }
+            }
+            V8PlanOp::LogicalOrStr { dst, src, lit } => {
+                if seen_call
+                    || dst >= regs
+                    || src >= regs
+                    || usize::from(lit) >= plan.str_lits.len()
+                {
+                    return false;
+                }
+            }
+            V8PlanOp::SelectUndef {
+                dst,
+                cond,
+                when_undef,
+                otherwise,
+            } => {
+                if seen_call
+                    || dst >= regs
+                    || cond >= regs
+                    || when_undef >= regs
+                    || otherwise >= regs
                 {
                     return false;
                 }
@@ -1652,7 +1909,11 @@ fn verify_plan(plan: &V8ScalarPlan) -> bool {
         return false;
     }
     if plan.is_pure_num
-        && (plan.has_call_param || plan.uses_str_slice || !plan.ops.iter().all(plan_op_is_pure_num))
+        && (plan.has_call_param
+            || plan.uses_str_slice
+            || plan.uses_string_ctor
+            || plan.brand_method.is_some()
+            || !plan.ops.iter().all(plan_op_is_pure_num))
     {
         return false;
     }
@@ -1719,7 +1980,9 @@ struct Compiler<'a> {
     has_this_write: bool,
     uses_str_slice: bool,
     uses_math_imul: bool,
+    uses_string_ctor: bool,
     has_call_param: bool,
+    brand_method: Option<Box<str>>,
     returned: bool,
     depth: u32,
 }
@@ -1744,7 +2007,9 @@ impl<'a> Compiler<'a> {
             has_this_write: false,
             uses_str_slice: false,
             uses_math_imul: false,
+            uses_string_ctor: false,
             has_call_param: false,
+            brand_method: None,
             returned: false,
             depth: 0,
         }
@@ -1754,7 +2019,19 @@ impl<'a> Compiler<'a> {
         let param_count = u8::try_from(self.params.len()).ok()?;
         let is_pure_num = !self.has_call_param
             && !self.uses_str_slice
+            && !self.uses_string_ctor
+            && self.brand_method.is_none()
             && self.ops.iter().all(plan_op_is_pure_num);
+        let obj_prop_keys = self
+            .obj_props
+            .iter()
+            .map(|prop| PropertyKey::from(JsString::from(prop.as_ref())))
+            .collect();
+        let str_lit_js = self
+            .str_lits
+            .iter()
+            .map(|lit| JsString::from(lit.as_ref()))
+            .collect();
         Some(V8ScalarPlan {
             param_count,
             reg_count: self.regs.reg_count(),
@@ -1762,11 +2039,15 @@ impl<'a> Compiler<'a> {
             has_this_write: self.has_this_write,
             uses_str_slice: self.uses_str_slice,
             uses_math_imul: self.uses_math_imul,
+            uses_string_ctor: self.uses_string_ctor,
             has_call_param: self.has_call_param,
             is_pure_num,
+            brand_method: self.brand_method,
             this_props: self.this_props,
             obj_props: self.obj_props,
+            obj_prop_keys,
             str_lits: self.str_lits,
+            str_lit_js,
             num_lits: self.num_lits,
             ops: self.ops,
         })
@@ -2078,7 +2359,7 @@ impl<'a> Compiler<'a> {
         match token {
             "const" | "let" => self.parse_var_decl(),
             "return" => self.parse_return_stmt(),
-            "this" => self.parse_this_write(),
+            "this" => self.parse_this_stmt(),
             _ => None,
         }
     }
@@ -2173,11 +2454,10 @@ impl<'a> Compiler<'a> {
         Some(())
     }
 
-    fn parse_this_write(&mut self) -> Option<()> {
+    fn parse_this_stmt(&mut self) -> Option<()> {
         if self.is_arrow {
             return None;
         }
-        self.uses_this = true;
         self.skip_ws();
         if self.peek() != Some(b'.') {
             return None;
@@ -2189,6 +2469,42 @@ impl<'a> Compiler<'a> {
             return None;
         }
         self.skip_ws();
+        match self.peek() {
+            Some(b'[') => self.parse_this_dyn_write(prop),
+            Some(b'=') if !matches!(self.peek_at(1), Some(b'=' | b'>')) => {
+                self.parse_this_write(prop)
+            }
+            Some(b'(') => self.parse_this_brand_call(prop),
+            _ => None,
+        }
+    }
+
+    fn parse_this_brand_call(&mut self, prop: &str) -> Option<()> {
+        let is_first = self.ops.is_empty()
+            && self.brand_method.is_none()
+            && self.stmt_count == 1
+            && !self.returned;
+        if !is_first || !is_valid_binding_ident(prop) || prop == "constructor" {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() != Some(b')') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() != Some(b';') {
+            return None;
+        }
+        self.pos += 1;
+        self.brand_method = Some(Box::from(prop));
+        self.uses_this = true;
+        Some(())
+    }
+
+    fn parse_this_write(&mut self, prop: &str) -> Option<()> {
+        self.uses_this = true;
         if self.peek() != Some(b'=') || matches!(self.peek_at(1), Some(b'=' | b'>')) {
             return None;
         }
@@ -2209,8 +2525,165 @@ impl<'a> Compiler<'a> {
         Some(())
     }
 
+    fn parse_this_dyn_write(&mut self, prop: &str) -> Option<()> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        let prop_idx = self.intern_this_prop(prop)?;
+        let obj = self.alloc_reg()?;
+        self.uses_this = true;
+        self.emit(V8PlanOp::LoadThisProp {
+            dst: obj,
+            prop: prop_idx,
+        })?;
+        let key = self.parse_expr()?;
+        self.skip_ws();
+        if self.peek() != Some(b']') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() != Some(b'=') || matches!(self.peek_at(1), Some(b'=' | b'>')) {
+            return None;
+        }
+        self.pos += 1;
+        let val = self.parse_expr()?;
+        self.skip_ws();
+        if self.peek() != Some(b';') {
+            return None;
+        }
+        self.pos += 1;
+        self.emit(V8PlanOp::SetDynProp { obj, key, val })?;
+        self.release_reg(obj);
+        self.release_reg(key);
+        self.release_reg(val);
+        Some(())
+    }
+
     fn parse_expr(&mut self) -> Option<u8> {
-        self.parse_binary(0)
+        let cond = self.parse_logical_or()?;
+        let save = self.pos;
+        self.skip_ws();
+        if !self.starts_with("===") {
+            self.pos = save;
+            return Some(cond);
+        }
+        if self.is_shadowed("undefined") {
+            return None;
+        }
+        self.pos += 3;
+        self.skip_ws();
+        if !self.starts_keyword("undefined") {
+            return None;
+        }
+        self.pos += "undefined".len();
+        self.skip_ws();
+        if self.peek() != Some(b'?') {
+            return None;
+        }
+        self.pos += 1;
+        let when_undef = self.parse_pure_atom()?;
+        self.skip_ws();
+        if self.peek() != Some(b':') {
+            return None;
+        }
+        self.pos += 1;
+        let otherwise = self.parse_pure_atom()?;
+        self.emit(V8PlanOp::SelectUndef {
+            dst: cond,
+            cond,
+            when_undef,
+            otherwise,
+        })?;
+        self.release_reg(when_undef);
+        self.release_reg(otherwise);
+        Some(cond)
+    }
+
+    fn parse_logical_or(&mut self) -> Option<u8> {
+        let lhs = self.parse_binary(0)?;
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            if !self.starts_with("||") {
+                self.pos = save;
+                break;
+            }
+            self.pos += 2;
+            self.skip_ws();
+            if !matches!(self.peek(), Some(b'"' | b'\'')) {
+                return None;
+            }
+            let text = self.parse_quoted_string()?;
+            let lit = self.add_str_lit(&text)?;
+            self.emit(V8PlanOp::LogicalOrStr {
+                dst: lhs,
+                src: lhs,
+                lit,
+            })?;
+        }
+        Some(lhs)
+    }
+
+    fn parse_pure_atom(&mut self) -> Option<u8> {
+        self.skip_ws();
+        let byte = self.peek()?;
+        if matches!(byte, b'"' | b'\'') {
+            let text = self.parse_quoted_string()?;
+            let lit = self.add_str_lit(&text)?;
+            let dst = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadStr { dst, lit })?;
+            return Some(dst);
+        }
+        if byte.is_ascii_digit() {
+            let value = self.parse_number()?;
+            let lit = self.add_num_lit(value)?;
+            let dst = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadNum { dst, lit })?;
+            return Some(dst);
+        }
+        if !is_ident_start(byte) {
+            return None;
+        }
+        let ident = self.read_ident_raw()?;
+        match ident {
+            "true" | "false" => {
+                let dst = self.alloc_reg()?;
+                self.emit(V8PlanOp::LoadBool {
+                    dst,
+                    val: ident == "true",
+                })?;
+                Some(dst)
+            }
+            "null" => {
+                let dst = self.alloc_reg()?;
+                self.emit(V8PlanOp::LoadNull { dst })?;
+                Some(dst)
+            }
+            "undefined" if !self.is_shadowed("undefined") => {
+                let dst = self.alloc_reg()?;
+                self.emit(V8PlanOp::LoadUndefined { dst })?;
+                Some(dst)
+            }
+            _ => self.parse_pure_atom_ident(ident),
+        }
+    }
+
+    fn parse_pure_atom_ident(&mut self, ident: &str) -> Option<u8> {
+        if let Some((_, local_reg)) = self.locals.iter().find(|(name, _)| *name == ident) {
+            let src = *local_reg;
+            let dst = self.alloc_reg()?;
+            self.emit(V8PlanOp::LoadReg { dst, src })?;
+            return Some(dst);
+        }
+        let param_idx = self.params.iter().position(|&param| param == ident)?;
+        let dst = self.alloc_reg()?;
+        self.emit(V8PlanOp::LoadArg {
+            dst,
+            arg: param_idx as u8,
+        })?;
+        Some(dst)
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Option<u8> {
@@ -2310,6 +2783,26 @@ impl<'a> Compiler<'a> {
         loop {
             let save = self.pos;
             self.skip_ws();
+            if self.peek() == Some(b'[') {
+                if simple_ident {
+                    return None;
+                }
+                self.pos += 1;
+                let key = self.parse_expr()?;
+                self.skip_ws();
+                if self.peek() != Some(b']') {
+                    return None;
+                }
+                self.pos += 1;
+                self.emit(V8PlanOp::LoadDynProp {
+                    dst: reg,
+                    obj: reg,
+                    key,
+                })?;
+                self.release_reg(key);
+                simple_ident = false;
+                continue;
+            }
             if self.peek() != Some(b'.') {
                 self.pos = save;
                 break;
@@ -2363,9 +2856,6 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if prop == "__proto__" {
-                return None;
-            }
-            if !simple_ident {
                 return None;
             }
             let prop_idx = self.intern_obj_prop(prop)?;
@@ -2442,6 +2932,7 @@ impl<'a> Compiler<'a> {
                     }
                     "this" => self.parse_this_read(),
                     "Math" if !self.is_shadowed("Math") => self.parse_math_imul(),
+                    "String" if !self.is_shadowed("String") => self.parse_string_prim(),
                     _ => {
                         if let Some((_, local_reg)) =
                             self.locals.iter().find(|(name, _)| *name == ident)
@@ -2481,6 +2972,29 @@ impl<'a> Compiler<'a> {
     fn is_shadowed(&self, ident: &str) -> bool {
         self.params.iter().any(|&param| param == ident)
             || self.locals.iter().any(|(local, _)| *local == ident)
+    }
+
+    fn parse_string_prim(&mut self) -> Option<(u8, bool)> {
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b')') {
+            return None;
+        }
+        let src = self.parse_expr()?;
+        self.skip_ws();
+        if self.peek() != Some(b')') {
+            return None;
+        }
+        self.pos += 1;
+        let dst = self.alloc_reg()?;
+        self.emit(V8PlanOp::ToStringPrim { dst, src })?;
+        self.release_reg(src);
+        self.uses_string_ctor = true;
+        Some((dst, false))
     }
 
     fn parse_math_imul(&mut self) -> Option<(u8, bool)> {
@@ -3044,6 +3558,11 @@ mod tests {
         host_proxies: Vec<JsObject>,
         pristine: bool,
         math_imul_pristine: bool,
+        string_ctor_pristine: bool,
+        brand_pristine: bool,
+        proxy_props: Vec<(JsObject, String, BoaValue)>,
+        proxy_writes: Vec<(String, BoaValue)>,
+        proxy_write_ok: bool,
         writes: Vec<(String, BoaValue)>,
         can_write_calls: usize,
     }
@@ -3059,6 +3578,11 @@ mod tests {
                 host_proxies: Vec::new(),
                 pristine: true,
                 math_imul_pristine: true,
+                string_ctor_pristine: true,
+                brand_pristine: true,
+                proxy_props: Vec::new(),
+                proxy_writes: Vec::new(),
+                proxy_write_ok: true,
                 writes: Vec::new(),
                 can_write_calls: 0,
             }
@@ -3082,6 +3606,34 @@ mod tests {
         fn with_math_imul_pristine(mut self, pristine: bool) -> Self {
             self.math_imul_pristine = pristine;
             self
+        }
+
+        fn with_string_ctor_pristine(mut self, pristine: bool) -> Self {
+            self.string_ctor_pristine = pristine;
+            self
+        }
+
+        fn with_brand_pristine(mut self, pristine: bool) -> Self {
+            self.brand_pristine = pristine;
+            self
+        }
+
+        fn with_proxy_write_ok(mut self, ok: bool) -> Self {
+            self.proxy_write_ok = ok;
+            self
+        }
+
+        fn add_proxy_prop(mut self, obj: &JsObject, name: &str, value: BoaValue) -> Self {
+            self.proxy_props
+                .push((obj.clone(), name.to_string(), value));
+            self
+        }
+
+        fn proxy_prop(&self, obj: &JsObject, name: &str) -> Option<BoaValue> {
+            self.proxy_props
+                .iter()
+                .find(|(candidate, key, _)| JsObject::equals(candidate, obj) && key == name)
+                .map(|(_, _, value)| value.clone())
         }
 
         fn prop(&self, name: &str) -> Option<&BoaValue> {
@@ -3136,6 +3688,71 @@ mod tests {
 
         fn math_imul_pristine(&self) -> bool {
             self.math_imul_pristine
+        }
+
+        fn read_proxy_prop(
+            &mut self,
+            obj: &JsObject,
+            _prop_idx: usize,
+            prop_name: &str,
+            _ctx: &mut Context,
+        ) -> Option<BoaValue> {
+            if !self.is_host_proxy(obj) {
+                return None;
+            }
+            Some(
+                self.proxy_prop(obj, prop_name)
+                    .unwrap_or_else(BoaValue::undefined),
+            )
+        }
+
+        fn read_proxy_dyn_prop(
+            &mut self,
+            obj: &JsObject,
+            key: &JsString,
+            _ctx: &mut Context,
+        ) -> Option<BoaValue> {
+            if !self.is_host_proxy(obj) {
+                return None;
+            }
+            let name = key.to_std_string_lossy();
+            Some(
+                self.proxy_prop(obj, &name)
+                    .unwrap_or_else(BoaValue::undefined),
+            )
+        }
+
+        fn write_proxy_dyn_prop(
+            &mut self,
+            obj: &JsObject,
+            key: &JsString,
+            val: BoaValue,
+            _ctx: &mut Context,
+        ) -> bool {
+            if !self.proxy_write_ok || !self.is_host_proxy(obj) {
+                return false;
+            }
+            let name = key.to_std_string_lossy();
+            match self
+                .proxy_props
+                .iter_mut()
+                .find(|(candidate, key, _)| JsObject::equals(candidate, obj) && key == &name)
+            {
+                Some((_, _, slot)) => *slot = val.clone(),
+                None => self
+                    .proxy_props
+                    .push((obj.clone(), name.clone(), val.clone())),
+            }
+            self.proxy_writes.push((name, val));
+            true
+        }
+
+        fn string_ctor_pristine(&self) -> bool {
+            self.string_ctor_pristine
+        }
+
+        fn brand_pristine(&self) -> bool {
+            self.brand_pristine
         }
     }
 
@@ -4445,8 +5062,6 @@ mod tests {
             "f() { const a = 1; const a = 2; return a; }",
             "f() { const undefined = 1; return undefined; }",
             "f() { return this; }",
-            "f() { return this.x.y; }",
-            "f(obj) { return obj.a.b; }",
             "f() { return (this.x = 1); }",
             "f() { return 1, 2; }",
             "f() { return this.a + this.b + this.c + this.d + this.e; }",
@@ -4986,5 +5601,362 @@ mod tests {
         let out = exec_pure_v8_ctor_plan(&unused_missing, &[BoaValue::from(4_i32)], true)
             .expect("unused missing param");
         assert_eq!(out[0], 5.0);
+    }
+
+    #[test]
+    fn mock_element_branded_plans_compile_and_execute() {
+        let mut ctx = Context::default();
+        let attrs = eval(
+            &mut ctx,
+            "({ tag: 'div', id: 'main', class: 'hero', style: 'color:red', children: [] })",
+        );
+        let attrs_obj = attrs.as_object().expect("attrs object");
+        let children = eval(&mut ctx, "[]");
+
+        let tag_plan = compile("get tagName() { this._brand(); return this._tag; }");
+        assert_eq!(tag_plan.brand_method.as_deref(), Some("_brand"));
+        assert!(tag_plan.uses_this);
+        assert!(!tag_plan.is_pure_num);
+        let mut host = MockHost::new(&[("_tag", str_val("div"))]);
+        assert_eq!(
+            str_of(exec_plan(&tag_plan, &[], &mut host, &mut ctx)),
+            "div"
+        );
+
+        let id_plan = compile("get id() { this._brand(); return this._attrs.id || \"\"; }");
+        assert!(id_plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::LogicalOrStr { .. })));
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "id", str_val("main"));
+        assert_eq!(
+            str_of(exec_plan(&id_plan, &[], &mut host, &mut ctx)),
+            "main"
+        );
+        let empty_attrs = eval(&mut ctx, "({})");
+        let empty_obj = empty_attrs.as_object().expect("empty object");
+        let mut host = MockHost::new(&[("_attrs", empty_attrs)])
+            .add_host_proxy(empty_obj.clone())
+            .add_proxy_prop(&empty_obj, "id", BoaValue::from(0));
+        assert_eq!(str_of(exec_plan(&id_plan, &[], &mut host, &mut ctx)), "");
+
+        let class_plan =
+            compile("get className() { this._brand(); return this._attrs.class || \"\"; }");
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "class", str_val("hero"));
+        let class_value = str_of(exec_plan(&class_plan, &[], &mut host, &mut ctx));
+        assert_eq!(class_value, "hero");
+
+        let attrs_plan = compile("get attributes() { this._brand(); return this._attrs; }");
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())]);
+        let result = value_of(exec_plan(&attrs_plan, &[], &mut host, &mut ctx));
+        let result_obj = result.as_object().expect("attributes object");
+        assert!(JsObject::equals(&result_obj, &attrs_obj));
+
+        let style_plan =
+            compile("get style() { this._brand(); return this._attrs.style || \"\"; }");
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "style", str_val("color:red"));
+        assert_eq!(
+            str_of(exec_plan(&style_plan, &[], &mut host, &mut ctx)),
+            "color:red"
+        );
+
+        let children_plan =
+            compile("get children() { this._brand(); return this._attrs.children; }");
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "children", children.clone());
+        let result = value_of(exec_plan(&children_plan, &[], &mut host, &mut ctx));
+        let result_obj = result.as_object().expect("children object");
+        let children_obj = children.as_object().expect("children array");
+        assert!(JsObject::equals(&result_obj, &children_obj));
+
+        let get_attr = compile(
+            "getAttribute(name) { this._brand(); const value = this._attrs[name]; return value === undefined ? null : value; }",
+        );
+        assert_eq!(get_attr.param_count, 1);
+        assert!(get_attr.uses_this);
+        assert!(get_attr
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::LoadDynProp { .. })));
+        assert!(get_attr
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::SelectUndef { .. })));
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "id", str_val("main"))
+            .add_proxy_prop(&attrs_obj, "data-x", str_val("yes"));
+        assert_eq!(
+            str_of(exec_plan(&get_attr, &[str_val("id")], &mut host, &mut ctx)),
+            "main"
+        );
+        let missing = value_of(exec_plan(
+            &get_attr,
+            &[str_val("missing")],
+            &mut host,
+            &mut ctx,
+        ));
+        assert!(missing.is_null());
+
+        let set_attr = compile(
+            "setAttribute(name, value) { this._brand(); this._attrs[name] = String(value); }",
+        );
+        assert_eq!(set_attr.param_count, 2);
+        assert!(set_attr.uses_string_ctor);
+        assert!(set_attr
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::ToStringPrim { .. })));
+        assert!(set_attr
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::SetDynProp { .. })));
+        assert!(!set_attr.is_pure_num);
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj.clone())
+            .add_proxy_prop(&attrs_obj, "id", str_val("main"));
+        let out = value_of(exec_plan(
+            &set_attr,
+            &[str_val("data-n"), BoaValue::from(42)],
+            &mut host,
+            &mut ctx,
+        ));
+        assert!(out.is_undefined());
+        assert_eq!(host.proxy_writes.len(), 1);
+        assert_eq!(host.proxy_writes[0].0, "data-n");
+        assert_eq!(
+            host.proxy_writes[0]
+                .1
+                .as_string()
+                .expect("string")
+                .to_std_string_lossy(),
+            "42"
+        );
+    }
+
+    #[test]
+    fn brand_method_must_be_first_statement() {
+        let mut ctx = Context::default();
+        let plan = compile("get id() { this._brand(); return this._attrs.id; }");
+        assert_eq!(plan.brand_method.as_deref(), Some("_brand"));
+        assert!(plan.uses_this);
+
+        for source in [
+            "get x() { const t = this._tag; this._brand(); return t; }",
+            "get x() { this._tag = 1; this._brand(); return this._tag; }",
+            "f() { this._brand(); this._brand(); return 1; }",
+            "f() { this._brand(1); return 1; }",
+            "() => { this._brand(); return 1; }",
+        ] {
+            assert_no_plan(source);
+        }
+        let brand_only = compile("f() { this._brand(); }");
+        assert_eq!(brand_only.brand_method.as_deref(), Some("_brand"));
+        assert!(value_of(run(
+            "f() { this._brand(); }",
+            &[],
+            &mut MockHost::new(&[]),
+            &mut ctx
+        ))
+        .is_undefined());
+
+        let mut host = MockHost::new(&[("_tag", str_val("div"))]).with_brand_pristine(false);
+        let plan = compile("get tagName() { this._brand(); return this._tag; }");
+        assert_eq!(plan.brand_method.as_deref(), Some("_brand"));
+        let blocked = exec_plan(&plan, &[], &mut host, &mut ctx);
+        assert!(matches!(blocked, V8PlanExec::Bail));
+        let mut host = MockHost::new(&[("_tag", str_val("div"))]);
+        assert_eq!(str_of(exec_plan(&plan, &[], &mut host, &mut ctx)), "div");
+    }
+
+    #[test]
+    fn new_plan_negative_controls() {
+        let mut ctx = Context::default();
+
+        assert_no_plan("f() { const String = 1; return String(2); }");
+        let shadowed_param = compile("f(String, x) { return String(x); }");
+        assert!(!shadowed_param.uses_string_ctor);
+        assert!(shadowed_param.has_call_param);
+        assert!(!shadowed_param
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::ToStringPrim { .. })));
+        let mut host = MockHost::new(&[]);
+        let cb = eval(&mut ctx, "(function(x) { return x + 1; })");
+        assert_eq!(
+            num_of(exec_plan(
+                &shadowed_param,
+                &[cb, BoaValue::from(4)],
+                &mut host,
+                &mut ctx
+            )),
+            5.0
+        );
+
+        assert_no_plan("f(undefined) { return this._attrs.x === undefined ? null : 1; }");
+        assert_no_plan(
+            "f() { const undefined = 1; return this._attrs.x === undefined ? null : 1; }",
+        );
+
+        let to_str = compile("f(x) { return String(x); }");
+        assert!(to_str.uses_string_ctor);
+        assert!(!to_str.is_pure_num);
+        let mut host = MockHost::new(&[]);
+        let obj = eval(
+            &mut ctx,
+            "globalThis.__ks_str_hits = 0; ({ valueOf() { globalThis.__ks_str_hits++; return 'bad'; } })",
+        );
+        assert!(matches!(
+            exec_plan(&to_str, &[obj], &mut host, &mut ctx),
+            V8PlanExec::Bail
+        ));
+        assert_eq!(
+            eval(&mut ctx, "globalThis.__ks_str_hits").as_number(),
+            Some(0.0)
+        );
+        let sym = eval(&mut ctx, "Symbol('s')");
+        assert!(matches!(
+            exec_plan(&to_str, &[sym], &mut host, &mut ctx),
+            V8PlanExec::Bail
+        ));
+        let big = eval(&mut ctx, "1n");
+        assert!(matches!(
+            exec_plan(&to_str, &[big], &mut host, &mut ctx),
+            V8PlanExec::Bail
+        ));
+        let mut impure = MockHost::new(&[]).with_string_ctor_pristine(false);
+        assert!(matches!(
+            exec_plan(&to_str, &[str_val("ok")], &mut impure, &mut ctx),
+            V8PlanExec::Bail
+        ));
+
+        for (arg, expected) in [
+            (BoaValue::from(-42_i32), "-42"),
+            (BoaValue::from(i32::MIN), "-2147483648"),
+            (BoaValue::from(1.5_f64), "1.5"),
+            (BoaValue::from(-0.0_f64), "0"),
+            (BoaValue::from(f64::NAN), "NaN"),
+            (BoaValue::from(f64::INFINITY), "Infinity"),
+            (BoaValue::from(f64::NEG_INFINITY), "-Infinity"),
+            (BoaValue::from(true), "true"),
+            (BoaValue::from(false), "false"),
+            (BoaValue::null(), "null"),
+            (BoaValue::undefined(), "undefined"),
+            (str_val("abc"), "abc"),
+        ] {
+            let mut host = MockHost::new(&[]);
+            assert_eq!(
+                str_of(exec_plan(&to_str, &[arg], &mut host, &mut ctx)),
+                expected
+            );
+        }
+
+        let set_attr = compile(
+            "setAttribute(name, value) { this._brand(); this._attrs[name] = String(value); }",
+        );
+        let attrs = eval(&mut ctx, "({})");
+        let attrs_obj = attrs.as_object().expect("attrs object");
+        let mut host = MockHost::new(&[("_attrs", attrs.clone())])
+            .add_host_proxy(attrs_obj)
+            .with_proxy_write_ok(false);
+        let outcome = exec_plan(
+            &set_attr,
+            &[str_val("data-x"), str_val("v")],
+            &mut host,
+            &mut ctx,
+        );
+        assert!(matches!(outcome, V8PlanExec::Bail));
+        assert!(host.proxy_writes.is_empty());
+
+        let mut host = MockHost::new(&[("_attrs", attrs)]);
+        let outcome = exec_plan(
+            &set_attr,
+            &[str_val("data-x"), BoaValue::from(7)],
+            &mut host,
+            &mut ctx,
+        );
+        assert!(matches!(outcome, V8PlanExec::Bail));
+        assert!(host.proxy_writes.is_empty());
+
+        for source in [
+            "f(o) { this.a = 1; this.b[o] = 2; }",
+            "f(o) { this.b[o] = 2; this.a = 1; }",
+            "f(o) { this.b[o] = 1; this.b[o] = 2; }",
+            "f(o, cb) { const r = cb(); this.b[o] = r; }",
+            "f(o) { this.b[o] = 1; return this.b[o]; }",
+        ] {
+            assert_no_plan(source);
+        }
+    }
+
+    #[test]
+    fn logical_or_str_and_select_undef_match_boa() {
+        let mut ctx = Context::default();
+        let mut host = MockHost::new(&[]);
+        assert_eq!(
+            num_of(run(
+                "f(a) { return a || \"fallback\"; }",
+                &[BoaValue::from(5)],
+                &mut host,
+                &mut ctx
+            )),
+            5.0
+        );
+        assert_eq!(
+            str_of(run(
+                "f(a) { return a || \"fallback\"; }",
+                &[BoaValue::from(0)],
+                &mut host,
+                &mut ctx
+            )),
+            "fallback"
+        );
+        assert_eq!(
+            str_of(run(
+                "f(a) { return a || \"fallback\"; }",
+                &[str_val("")],
+                &mut host,
+                &mut ctx
+            )),
+            "fallback"
+        );
+        assert_eq!(
+            str_of(run(
+                "f(a) { return a || \"fallback\"; }",
+                &[str_val("keep")],
+                &mut host,
+                &mut ctx
+            )),
+            "keep"
+        );
+        let kept_bool = value_of(run(
+            "f(a) { return a || \"fallback\"; }",
+            &[BoaValue::from(true)],
+            &mut host,
+            &mut ctx,
+        ));
+        assert_eq!(kept_bool.as_boolean(), Some(true));
+
+        let plan = compile("f(a) { return a === undefined ? null : a; }");
+        assert!(plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, V8PlanOp::SelectUndef { .. })));
+        let undef = value_of(exec_plan(
+            &plan,
+            &[BoaValue::undefined()],
+            &mut host,
+            &mut ctx,
+        ));
+        assert!(undef.is_null());
+        let kept = value_of(exec_plan(&plan, &[BoaValue::from(3)], &mut host, &mut ctx));
+        assert_eq!(kept.as_number(), Some(3.0));
     }
 }

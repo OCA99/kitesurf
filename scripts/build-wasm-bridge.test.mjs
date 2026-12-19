@@ -82,6 +82,7 @@ function loadBridgePreamble(options = {}) {
     "__ks_v8_get_id_lease",
     "__ks_v8_probe_fn_plan",
     "__ks_v8_revalidate_slot",
+    "__ksCheckProtoBrand",
     "__ks_v8_flush_dirty_batch",
     "__ks_v8_index_snapshot",
     "__ks_v8_index_flush",
@@ -8635,7 +8636,7 @@ test("v8 probe fn plan encodes plain method getter and setter once and caches id
     new TextDecoder().decode(new Uint8Array(state.memory.buffer, state.stringOffset, flag)),
     src,
   );
-  assert.equal(state.memory[planWords + 172], 1);
+  assert.equal(state.memory[planWords + 172], 7);
   state.memory[HOST_META_IDX + 4] = 0;
   new Uint8Array(state.memory.buffer, state.stringOffset, src.length).fill(0x21);
   assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
@@ -8701,10 +8702,10 @@ test("v8 probe fn plan syncs String.prototype.slice freshness without invoking g
   let getterCalls = 0;
   try {
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), -1);
-    assert.equal(state.memory[okWord], 1);
+    assert.equal(state.memory[okWord], 7);
     String.prototype.slice = function slice() { return ""; };
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
-    assert.equal(state.memory[okWord], 0);
+    assert.equal(state.memory[okWord], 6);
     Object.defineProperty(String.prototype, "slice", {
       configurable: true,
       get() {
@@ -8713,11 +8714,11 @@ test("v8 probe fn plan syncs String.prototype.slice freshness without invoking g
       },
     });
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
-    assert.equal(state.memory[okWord], 0);
+    assert.equal(state.memory[okWord], 6);
     assert.equal(getterCalls, 0);
     Object.defineProperty(String.prototype, "slice", origDesc);
     assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 0), 1);
-    assert.equal(state.memory[okWord], 1);
+    assert.equal(state.memory[okWord], 7);
   } finally {
     Object.defineProperty(String.prototype, "slice", origDesc);
   }
@@ -8866,11 +8867,26 @@ test("v8 probe fn plan rejects proxies, proxy prototypes, async, generators and 
   }
 });
 
-function writeRevalidateBuf(state, binds, props, needSlice = false, needMathImul = false) {
+function writeRevalidateBuf(
+  state,
+  binds,
+  props,
+  needSlice = false,
+  needMathImul = false,
+  needStringCtor = false,
+  needBrand = false,
+  brandKeyId = 0,
+) {
   const base = state.planOffset >>> 2;
   const mem = state.memory;
-  for (let i = 0; i < 24; i++) mem[base + i] = 0;
-  mem[base] = (binds.length | (needSlice ? 0x100 : 0) | (needMathImul ? 0x200 : 0)) >>> 0;
+  for (let i = 0; i < 48; i++) mem[base + i] = 0;
+  mem[base] =
+    (binds.length |
+      (needSlice ? 0x100 : 0) |
+      (needMathImul ? 0x200 : 0) |
+      (needStringCtor ? 0x400 : 0) |
+      (needBrand ? 0x800 : 0)) >>>
+    0;
   mem[base + 1] = props.length;
   for (let i = 0; i < binds.length; i++) {
     const b = base + 2 + i * 3;
@@ -8878,7 +8894,8 @@ function writeRevalidateBuf(state, binds, props, needSlice = false, needMathImul
     mem[b + 1] = binds[i][1] >>> 0;
     mem[b + 2] = binds[i][2] >>> 0;
   }
-  for (let j = 0; j < props.length; j++) mem[base + 14 + j] = props[j] >>> 0;
+  for (let j = 0; j < props.length; j++) mem[base + 26 + j] = props[j] >>> 0;
+  mem[base + 46] = brandKeyId >>> 0;
   return base;
 }
 
@@ -8925,24 +8942,24 @@ test("v8 revalidate slot validates methods/getters/setters and packs primitive o
     [5, 6],
     true,
   );
-  assert.equal(env.__ks_v8_revalidate_slot(7), 0x3f);
+  assert.equal(env.__ks_v8_revalidate_slot(7), (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9));
   assert.equal(state.memory[base + 172], 1);
-  assert.equal(state.memory[base + 16], (7 << 8) | 4);
+  assert.equal(state.memory[base + 30], (7 << 8) | 4);
   const f64 = new Float64Array(1);
   const u32 = new Uint32Array(f64.buffer);
   f64[0] = 42;
-  assert.equal(state.memory[base + 17], u32[0]);
-  assert.equal(state.memory[base + 18], u32[1]);
-  assert.equal(state.memory[base + 20], (7 << 8) | 3);
-  assert.equal(state.memory[base + 21], 0);
-  assert.equal(state.memory[base + 22], 0);
+  assert.equal(state.memory[base + 31], u32[0]);
+  assert.equal(state.memory[base + 32], u32[1]);
+  assert.equal(state.memory[base + 34], (7 << 8) | 3);
+  assert.equal(state.memory[base + 35], 0);
+  assert.equal(state.memory[base + 36], 0);
 
   obj.step = function replacement() {};
   Object.defineProperty(proto, "next", { configurable: true, get: fnGet, set: undefined });
   obj.combine = 123;
   assert.equal(
     env.__ks_v8_revalidate_slot(7),
-    (1 << 1) | (1 << 4) | (1 << 5),
+    (1 << 1) | (1 << 8) | (1 << 9),
   );
   Object.defineProperty(proto, "next", {
     configurable: true,
@@ -8951,7 +8968,7 @@ test("v8 revalidate slot validates methods/getters/setters and packs primitive o
   });
   assert.equal(
     env.__ks_v8_revalidate_slot(7),
-    (1 << 4) | (1 << 5),
+    (1 << 8) | (1 << 9),
   );
   const origSliceDesc = Object.getOwnPropertyDescriptor(String.prototype, "slice");
   try {
@@ -9026,18 +9043,18 @@ test("v8 revalidate slot skips accessor, inherited and non-primitive props witho
   const base = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [1, 2]);
   assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
   assert.equal(getterCalls, 0);
-  assert.equal(state.memory[base + 16], 0);
-  assert.equal(state.memory[base + 20], 0);
+  assert.equal(state.memory[base + 30], 0);
+  assert.equal(state.memory[base + 34], 0);
   const badBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 3]);
   assert.equal(env.__ks_v8_revalidate_slot(10), 0b11);
   assert.equal(getterCalls, 0);
-  assert.equal(state.memory[badBase + 16], 0);
-  assert.equal(state.memory[badBase + 20], 0);
+  assert.equal(state.memory[badBase + 30], 0);
+  assert.equal(state.memory[badBase + 34], 0);
   const goodBase = writeRevalidateBuf(state, [[4, 0, 2], [5, 0, 2]], [2, 6]);
-  assert.equal(env.__ks_v8_revalidate_slot(10), (1 << 0) | (1 << 1) | (1 << 5));
+  assert.equal(env.__ks_v8_revalidate_slot(10), (1 << 0) | (1 << 1) | (1 << 9));
   assert.equal(getterCalls, 0);
-  assert.equal(state.memory[goodBase + 16], 0);
-  assert.equal(state.memory[goodBase + 20] & 0xff, 4);
+  assert.equal(state.memory[goodBase + 30], 0);
+  assert.equal(state.memory[goodBase + 34] & 0xff, 4);
 });
 
 function writeDirtyBatch(state, entries) {
@@ -9212,7 +9229,7 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
   writeRevalidateBuf(state, [[1, 1, 4], [1, 2, 5]], [], true);
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
-  assert.equal(state.memory[okWord], 1);
+  assert.equal(state.memory[okWord], 7);
   assert.equal(nextReads, 2);
   assert.equal(getCalls, 0);
   assert.equal(setCalls, 0);
@@ -9222,7 +9239,7 @@ test("v8 revalidate slot gates slice check and dedupes shared-key descriptors", 
     String.prototype.slice = function slice() { return ""; };
     state.memory[okWord] = 7;
     assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
-    assert.equal(state.memory[okWord], 0);
+    assert.equal(state.memory[okWord], 6);
     assert.equal(nextReads, 3);
     assert.equal(getCalls, 0);
     assert.equal(setCalls, 0);
@@ -9260,6 +9277,173 @@ test("v8 revalidate slot gates Math.imul check on bind flag bit", () => {
   state.memory[okWord] = 7;
   assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
   assert.equal(state.memory[okWord], 1);
+});
+
+test("v8 proto brand check accepts branded ES6 classes and rejects tampering", () => {
+  const { env } = loadBridgePreamble();
+  class MockElement {
+    _brand() {
+      if (!(this instanceof MockElement)) throw new TypeError("Illegal invocation");
+    }
+    get tagName() {
+      this._brand();
+      return "DIV";
+    }
+  }
+  const proto = MockElement.prototype;
+  assert.equal(env.__ksCheckProtoBrand(new MockElement(), proto, "_brand"), 1);
+
+  const shadowed = new MockElement();
+  shadowed._brand = function _brand() {};
+  assert.equal(env.__ksCheckProtoBrand(shadowed, proto, "_brand"), 0);
+
+  class Sub extends MockElement {}
+  assert.equal(env.__ksCheckProtoBrand(new Sub(), proto, "_brand"), 0);
+
+  const origTypeError = Object.getOwnPropertyDescriptor(globalThis, "TypeError");
+  try {
+    Object.defineProperty(globalThis, "TypeError", {
+      configurable: true,
+      writable: true,
+      value: function FakeTypeError() {},
+    });
+    assert.equal(env.__ksCheckProtoBrand(new MockElement(), proto, "_brand"), 0);
+  } finally {
+    Object.defineProperty(globalThis, "TypeError", origTypeError);
+  }
+
+  Object.defineProperty(MockElement, Symbol.hasInstance, {
+    configurable: true,
+    value: () => false,
+  });
+  assert.equal(env.__ksCheckProtoBrand(new MockElement(), proto, "_brand"), 0);
+  delete MockElement[Symbol.hasInstance];
+  assert.equal(env.__ksCheckProtoBrand(new MockElement(), proto, "_brand"), 1);
+
+  function Legacy() {}
+  const legacyProto = {
+    _brand() {
+      if (!(this instanceof Legacy)) throw new TypeError("Illegal invocation");
+    },
+  };
+  Object.defineProperty(legacyProto, "constructor", {
+    value: Legacy,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Legacy.prototype = legacyProto;
+  const legacy = Object.create(legacyProto);
+  assert.equal(env.__ksCheckProtoBrand(legacy, legacyProto, "_brand"), 0);
+  Object.defineProperty(Legacy, "prototype", { writable: false });
+  assert.equal(env.__ksCheckProtoBrand(legacy, legacyProto, "_brand"), 0);
+
+  class WrongBrandName {
+    _brand() {
+      if (!(this instanceof OtherName)) throw new TypeError("Illegal invocation");
+    }
+  }
+  assert.equal(
+    env.__ksCheckProtoBrand(new WrongBrandName(), WrongBrandName.prototype, "_brand"),
+    0,
+  );
+});
+
+test("v8 probe fn plan enforces brand checks per receiver", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  class MockElement {
+    _brand() {
+      if (!(this instanceof MockElement)) throw new TypeError("Illegal invocation");
+    }
+    get tagName() {
+      this._brand();
+      return "DIV";
+    }
+  }
+  const obj = new MockElement();
+  env.__ks_v8_mirror_set(0, obj);
+  env.__ks_v8_key_set(1, "tagName");
+  const okWord = (state.planOffset >>> 2) + 172;
+  assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 1), -1);
+  assert.equal((state.memory[okWord] & 8) !== 0, true);
+  state.memory[HOST_META_IDX + 4] = 0;
+  assert.equal(env.__ks_v8_probe_fn_plan(0, 1, 1) > 0, true);
+  assert.equal((state.memory[okWord] & 8) !== 0, true);
+
+  const bad = new MockElement();
+  Object.defineProperty(bad, "_brand", { value() {} });
+  env.__ks_v8_mirror_set(1, bad);
+  assert.equal(env.__ks_v8_probe_fn_plan(1, 1, 1), 0);
+  assert.equal((state.memory[okWord] & 8) !== 0, false);
+});
+
+test("v8 revalidate slot checks brand key and refreshes intrinsic bits", () => {
+  let state;
+  const loaded = loadBridgePreamble({
+    ascii: true,
+    rawWasm: { ks_bridge_plan_buf_ptr: () => state.planOffset },
+  });
+  state = loaded.state;
+  const { env } = loaded;
+  env.__ks_bridge_proxy_traps();
+  class MockElement {
+    _brand() {
+      if (!(this instanceof MockElement)) throw new TypeError("Illegal invocation");
+    }
+    tagName() {
+      this._brand();
+      return "DIV";
+    }
+  }
+  const fn = MockElement.prototype.tagName;
+  env.__ksV8FnPlanId.set(fn, 3);
+  env.__ks_v8_mirror_set(7, new MockElement());
+  env.__ks_v8_key_set(1, "tagName");
+  env.__ks_v8_key_set(2, "_brand");
+  const base = writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 3],
+      [1, 0, 3],
+    ],
+    [],
+    false,
+    false,
+    true,
+    true,
+    2,
+  );
+  state.memory[base + 172] = 0;
+  assert.equal(env.__ks_v8_revalidate_slot(7), 0b11);
+  assert.equal(state.memory[base + 172] & 2, 2);
+  assert.equal(state.memory[base + 172] & 8, 8);
+
+  const shadowed = new MockElement();
+  Object.defineProperty(shadowed, "_brand", { value() {} });
+  env.__ks_v8_mirror_set(8, shadowed);
+  writeRevalidateBuf(
+    state,
+    [
+      [1, 0, 3],
+      [1, 0, 3],
+    ],
+    [],
+    false,
+    false,
+    true,
+    true,
+    2,
+  );
+  state.memory[base + 172] = 0;
+  assert.equal(env.__ks_v8_revalidate_slot(8), 0);
+  assert.equal(state.memory[base + 172] & 8, 0);
 });
 
 test("null-prototype mirror, key and string tables ignore numeric prototype setters", () => {

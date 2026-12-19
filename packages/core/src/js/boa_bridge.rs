@@ -611,7 +611,22 @@ thread_local! {
 
 #[inline]
 fn v8_str_slice_pristine() -> bool {
-    BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].load(Ordering::Relaxed) == 1
+    (BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].load(Ordering::Relaxed) & 1) != 0
+}
+
+#[inline]
+fn v8_string_ctor_pristine() -> bool {
+    (BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].load(Ordering::Relaxed) & 2) != 0
+}
+
+#[inline]
+fn v8_brand_ok_flag() -> bool {
+    (BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].load(Ordering::Relaxed) & 8) != 0
+}
+
+#[inline]
+fn mark_v8_brand_ok() {
+    BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].fetch_or(8, Ordering::Relaxed);
 }
 
 #[inline]
@@ -2252,6 +2267,8 @@ fn v8_plan_set(slot: u32, key_id: u32, mode: u8) -> usize {
 struct CompiledV8Plan {
     plan: crate::js::v8_scalar_plan::V8ScalarPlan,
     this_key_ids: [u32; 4],
+    obj_key_ids: [u32; 8],
+    brand_key_id: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2290,6 +2307,8 @@ thread_local! {
     static V8_ACTIVE_BOUND: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static V8_PLAN_USES_STR_SLICE: Cell<bool> = const { Cell::new(false) };
     static V8_PLAN_USES_MATH_IMUL: Cell<bool> = const { Cell::new(false) };
+    static V8_PLAN_USES_STRING_CTOR: Cell<bool> = const { Cell::new(false) };
+    static V8_PLAN_USES_BRAND: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
@@ -2530,8 +2549,19 @@ fn record_v8_ctor_method_rejected(ctor_slot: u32, key_id: u32) {
 
 #[inline]
 fn clear_v8_plan_str_slice_ok() {
+    let mut mask = 0u32;
     if V8_PLAN_USES_STR_SLICE.with(Cell::get) {
-        BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK].store(0, Ordering::Relaxed);
+        mask |= 1;
+    }
+    if V8_PLAN_USES_STRING_CTOR.with(Cell::get) {
+        mask |= 2;
+    }
+    if V8_PLAN_USES_BRAND.with(Cell::get) {
+        mask |= 4 | 8;
+    }
+    if mask != 0 {
+        let word = &BRIDGE_PLAN_BUF[PLAN_WORD_STR_SLICE_OK];
+        word.store(word.load(Ordering::Relaxed) & !mask, Ordering::Relaxed);
     }
     if V8_PLAN_USES_MATH_IMUL.with(Cell::get) {
         BRIDGE_PLAN_BUF[PLAN_WORD_V8_MATH_IMUL_OK].store(0, Ordering::Relaxed);
@@ -2765,18 +2795,42 @@ fn compile_probed_v8_plan() -> Option<Rc<CompiledV8Plan>> {
         let key = JsString::from(name.as_ref());
         *slot = resolve_boa_key_id(&key)?;
     }
+    let mut obj_key_ids = [0u32; 8];
+    for (i, name) in plan.obj_props.iter().enumerate() {
+        let slot = obj_key_ids.get_mut(i)?;
+        let key = JsString::from(name.as_ref());
+        *slot = resolve_boa_key_id(&key)?;
+    }
+    let brand_key_id = match plan.brand_method.as_ref() {
+        Some(name) => {
+            let key = JsString::from(name.as_ref());
+            resolve_boa_key_id(&key)?
+        }
+        None => 0,
+    };
     if plan.uses_str_slice {
         V8_PLAN_USES_STR_SLICE.with(|c| c.set(true));
     }
     if plan.uses_math_imul {
         V8_PLAN_USES_MATH_IMUL.with(|c| c.set(true));
     }
-    Some(Rc::new(CompiledV8Plan { plan, this_key_ids }))
+    if plan.uses_string_ctor {
+        V8_PLAN_USES_STRING_CTOR.with(|c| c.set(true));
+    }
+    if plan.brand_method.is_some() {
+        V8_PLAN_USES_BRAND.with(|c| c.set(true));
+    }
+    Some(Rc::new(CompiledV8Plan {
+        plan,
+        this_key_ids,
+        obj_key_ids,
+        brand_key_id,
+    }))
 }
 
 fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
-    let mut binds = [(0u32, 0u8, 0u8); 4];
-    let mut bind_idx = [usize::MAX; 4];
+    let mut binds = [(0u32, 0u8, 0u8); 8];
+    let mut bind_idx = [usize::MAX; 8];
     let mut bind_count = 0usize;
     let mut total_hits = 0u32;
     V8_ACTIVE_BOUND.with(|act| {
@@ -2799,7 +2853,7 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
                 }
                 let entry = &table[idx];
                 if entry.slot == slot && entry.state == V8_PLAN_STATE_BOUND && entry.plan_id != 0 {
-                    if bind_count >= 4 {
+                    if bind_count >= 8 {
                         break;
                     }
                     bind_idx[bind_count] = idx;
@@ -2846,29 +2900,40 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
             j -= 1;
         }
     }
-    let mut prop_keys = [0u32; 2];
+    let mut prop_keys = [0u32; 4];
     let mut prop_count = 0usize;
+    let mut brand_key_id = 0u32;
+    let mut brand_conflict = false;
     V8_SCALAR_PLANS.with(|cell| {
         let plans = cell.borrow();
         for &(_key_id, _mode, plan_id) in binds[..bind_count].iter() {
             let Some(Some(compiled)) = plans.get(plan_id as usize).and_then(|p| p.as_ref()) else {
                 continue;
             };
+            if compiled.plan.brand_method.is_some() {
+                if compiled.brand_key_id == 0 {
+                    brand_conflict = true;
+                } else if brand_key_id == 0 {
+                    brand_key_id = compiled.brand_key_id;
+                } else if brand_key_id != compiled.brand_key_id {
+                    brand_conflict = true;
+                }
+            }
             for &key_id in compiled.this_key_ids.iter() {
                 if key_id == 0 || prop_keys[..prop_count].contains(&key_id) {
                     continue;
                 }
-                if prop_count >= 2 {
+                if prop_count >= 4 {
                     break;
                 }
                 prop_keys[prop_count] = key_id;
                 prop_count += 1;
             }
-            if prop_count >= 2 {
-                break;
-            }
         }
     });
+    if brand_conflict {
+        return false;
+    }
     if boa_state() & BOA_STATE_DIRTY != 0 {
         let mut dirty_here = false;
         for &(key_id, _mode, _plan_id) in binds[..bind_count].iter() {
@@ -2904,7 +2969,13 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
             0x200
         } else {
             0
-        };
+        }
+        | if V8_PLAN_USES_STRING_CTOR.with(Cell::get) {
+            0x400
+        } else {
+            0
+        }
+        | if brand_key_id != 0 { 0x800 } else { 0 };
     plan_buf_put(0, bind_word);
     plan_buf_put(1, prop_count as u32);
     for (i, &(key_id, mode, plan_id)) in binds[..bind_count].iter().enumerate() {
@@ -2914,11 +2985,12 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
         plan_buf_put(base + 2, u32::from(plan_id));
     }
     for j in 0..prop_count {
-        plan_buf_put(14 + j, prop_keys[j]);
+        plan_buf_put(26 + j, prop_keys[j]);
     }
+    plan_buf_put(46, brand_key_id);
     let mask = __ks_v8_revalidate_slot(slot);
     let mut any = false;
-    if mask & 0xf != 0 {
+    if mask & 0xff != 0 {
         V8_PLAN_BINDINGS.with(|cell| {
             let mut table = cell.borrow_mut();
             for i in 0..bind_count {
@@ -2934,18 +3006,18 @@ fn try_batch_revalidate_slot(target_idx: usize, slot: u32, epoch: u32) -> bool {
         });
     }
     for j in 0..prop_count {
-        if (mask & (1 << (4 + j))) == 0 {
+        if (mask & (1 << (8 + j))) == 0 {
             continue;
         }
-        let packed = BRIDGE_PLAN_BUF[16 + j * 4].load(Ordering::Relaxed);
+        let packed = BRIDGE_PLAN_BUF[30 + j * 4].load(Ordering::Relaxed);
         let tag = (packed & 0xff) as u8;
         if tag > LV_NUM {
             continue;
         }
         let flags = ((packed >> 8) & 0xff) as u8;
         let bits = if tag == LV_NUM {
-            let lo = BRIDGE_PLAN_BUF[17 + j * 4].load(Ordering::Relaxed);
-            let hi = BRIDGE_PLAN_BUF[18 + j * 4].load(Ordering::Relaxed);
+            let lo = BRIDGE_PLAN_BUF[31 + j * 4].load(Ordering::Relaxed);
+            let hi = BRIDGE_PLAN_BUF[32 + j * 4].load(Ordering::Relaxed);
             u64::from(lo) | (u64::from(hi) << 32)
         } else {
             0
@@ -2999,6 +3071,17 @@ fn probe_construct_method_plan(slot: u32, key_id: u32, ctor_slot: u32) -> u8 {
         });
     }
     if !v8_scalar_plan_usable(id) {
+        record_v8_ctor_method_rejected(ctor_slot, key_id);
+        return 0;
+    }
+    let brand_required = V8_SCALAR_PLANS.with(|cell| {
+        cell.borrow()
+            .get(id)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.as_ref())
+            .is_some_and(|c| c.plan.brand_method.is_some())
+    });
+    if brand_required && !v8_brand_ok_flag() {
         record_v8_ctor_method_rejected(ctor_slot, key_id);
         return 0;
     }
@@ -3174,9 +3257,15 @@ fn resolve_v8_plan_id(slot: u32, key_id: u32, mode: u8) -> u8 {
             cell.borrow_mut()[id] = Some(compiled);
         });
     }
-    let usable =
-        V8_SCALAR_PLANS.with(|cell| cell.borrow().get(id).cloned().flatten().flatten().is_some());
-    if usable {
+    let brand_required = V8_SCALAR_PLANS.with(|cell| {
+        cell.borrow()
+            .get(id)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.as_ref())
+            .map(|c| c.plan.brand_method.is_some())
+    });
+    let usable = brand_required.is_some();
+    if usable && (brand_required != Some(true) || v8_brand_ok_flag()) {
         v8_plan_upsert(
             slot,
             key_id,
@@ -3250,6 +3339,45 @@ fn v8_plan_write_this(slot: u32, key_id: u32, value: &BoaValue) -> bool {
 struct BridgeV8PlanHost {
     slot: u32,
     this_key_ids: [u32; 4],
+    obj_key_ids: [u32; 8],
+    brand_ok: bool,
+}
+
+fn plan_proxy_raw_handle(obj: &JsObject) -> Option<(u64, JsObject)> {
+    let Some(proxy) = obj.downcast_ref::<boa_engine::builtins::proxy::Proxy>() else {
+        return None;
+    };
+    let (target, handler) = proxy.target_and_handler_ref()?;
+    if !handler.is::<HostProxyTraps>() {
+        return None;
+    }
+    let raw = read_v8_handle_raw_slots(target).or_else(|| read_v8_handle_sentinel(target))?;
+    let inner = target.clone();
+    drop(proxy);
+    if raw & LAZY_ANY_HANDLE_MASK != 0 {
+        return None;
+    }
+    Some((raw, inner))
+}
+
+fn plan_read_child_prop(
+    obj: &JsObject,
+    key_id: u32,
+    key: Option<&JsString>,
+    ctx: &mut Context,
+) -> Option<BoaValue> {
+    let (handle, target) = plan_proxy_raw_handle(obj)?;
+    let child_slot = lease_slot(handle)?;
+    if let Some((val, _flags)) = prop_lease_lookup(child_slot, key_id) {
+        return lease_val_to_boa(val, ctx);
+    }
+    if has_lease_lookup(child_slot, key_id).is_some_and(|(present, _)| !present) {
+        return Some(BoaValue::undefined());
+    }
+    match prop_lease_fill(child_slot, key_id, key, handle, &target, false, ctx) {
+        Ok(Some(value)) => Some(value),
+        _ => None,
+    }
 }
 
 impl V8PlanHost for BridgeV8PlanHost {
@@ -3264,6 +3392,15 @@ impl V8PlanHost for BridgeV8PlanHost {
             LV_NUM => Some(BoaValue::from(f64::from_bits(val.bits))),
             LV_STR => cached_boa_string(val.bits as u32).map(BoaValue::from),
             LV_BOA_STR => boa_lease_string_get(val.aux).map(BoaValue::from),
+            LV_OBJ => {
+                let o = weak_boa_get(val.bits)?;
+                if CC_ACTIVE.with(Cell::get) {
+                    if let Some(n) = bridged_v8_handle_slots(&o) {
+                        cc_touch_v8(n);
+                    }
+                }
+                Some(o.into())
+            }
             _ => None,
         }
     }
@@ -3301,6 +3438,70 @@ impl V8PlanHost for BridgeV8PlanHost {
 
     fn math_imul_pristine(&self) -> bool {
         plan_v8_math_imul_ok()
+    }
+
+    fn read_proxy_prop(
+        &mut self,
+        obj: &JsObject,
+        prop_idx: usize,
+        _prop_name: &str,
+        ctx: &mut Context,
+    ) -> Option<BoaValue> {
+        let prop_key = *self.obj_key_ids.get(prop_idx)?;
+        if prop_key == 0 {
+            return None;
+        }
+        plan_read_child_prop(obj, prop_key, None, ctx)
+    }
+
+    fn read_proxy_dyn_prop(
+        &mut self,
+        obj: &JsObject,
+        key: &JsString,
+        ctx: &mut Context,
+    ) -> Option<BoaValue> {
+        let key_id = resolve_boa_key_id(key)?;
+        plan_read_child_prop(obj, key_id, Some(key), ctx)
+    }
+
+    fn write_proxy_dyn_prop(
+        &mut self,
+        obj: &JsObject,
+        key: &JsString,
+        val: BoaValue,
+        ctx: &mut Context,
+    ) -> bool {
+        let Some((handle, target)) = plan_proxy_raw_handle(obj) else {
+            return false;
+        };
+        let Some(child_slot) = lease_slot(handle) else {
+            return false;
+        };
+        let Some(key_id) = resolve_boa_key_id(key) else {
+            return false;
+        };
+        match try_prop_lease_set(child_slot, key_id, &val, ctx) {
+            Some(Ok(true)) => return true,
+            Some(Ok(false)) | Some(Err(_)) => return false,
+            None => {}
+        }
+        match prop_lease_fill(child_slot, key_id, Some(key), handle, &target, false, ctx) {
+            Ok(Some(_)) => {
+                matches!(
+                    try_prop_lease_set(child_slot, key_id, &val, ctx),
+                    Some(Ok(true))
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn string_ctor_pristine(&self) -> bool {
+        v8_string_ctor_pristine()
+    }
+
+    fn brand_pristine(&self) -> bool {
+        self.brand_ok
     }
 }
 
@@ -3423,9 +3624,17 @@ fn try_exec_v8_scalar_plan(
             return None;
         }
     }
+    // A brand plan reaches here only after this epoch's probe or revalidation
+    // passed the brand check; restore the bit after later probes overwrote it.
+    let has_brand = compiled.plan.brand_method.is_some();
+    if has_brand && !v8_brand_ok_flag() {
+        mark_v8_brand_ok();
+    }
     let mut host = BridgeV8PlanHost {
         slot,
         this_key_ids: compiled.this_key_ids,
+        obj_key_ids: compiled.obj_key_ids,
+        brand_ok: !has_brand || v8_brand_ok_flag(),
     };
     match exec_v8_scalar_plan(&compiled.plan, args, &mut host, ctx) {
         V8PlanExec::Value(value) => Some(Ok(value)),
@@ -9419,6 +9628,7 @@ fn host_trap_get(
             }
             let recv = inheriting_receiver_for_target(Some(receiver), target, handle, ctx);
             if recv.is_none() {
+                let direct_receiver = receiver_is_direct_target(receiver, target);
                 let is_length = key_js.len() == 6 && key_js == &js_string!("length");
                 let is_byte_length = key_js.len() == 10 && key_js == &js_string!("byteLength");
                 let key_id = if is_length || is_byte_length {
@@ -9471,10 +9681,12 @@ fn host_trap_get(
                                 return Ok(v);
                             }
                         }
-                        if let Some(v) =
-                            prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
-                        {
-                            return Ok(v);
+                        if direct_receiver {
+                            if let Some(v) =
+                                prop_lease_try_negative(slot, key_id, key_js, handle, target, ctx)?
+                            {
+                                return Ok(v);
+                            }
                         }
                         if let Some(v) =
                             prop_lease_fill(slot, key_id, Some(key_js), handle, target, true, ctx)?
@@ -9900,6 +10112,20 @@ fn host_trap_get_symbol(
         Ok(res) => Ok(v8_property_to_boa(res, None, (handle, target), ctx)),
         Err(e) => getter_threw(e, ctx),
     }
+}
+
+fn receiver_is_direct_target(receiver: &BoaValue, target: &JsObject) -> bool {
+    receiver
+        .with_object(|recv| {
+            recv.downcast_ref::<BoaProxy>().is_some_and(|proxy| {
+                proxy
+                    .target_and_handler_ref()
+                    .is_some_and(|(recv_target, recv_handler)| {
+                        JsObject::equals(recv_target, target) && recv_handler.is::<HostProxyTraps>()
+                    })
+            })
+        })
+        .unwrap_or(false)
 }
 
 // A V8 getter found through a boa object's prototype chain runs with that object as `this`,

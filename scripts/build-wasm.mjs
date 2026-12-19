@@ -846,6 +846,10 @@ const __ksFnHasInstance = __ksFnProto[__ksSymbolHasInstance];
 const __ksFnToString = __ksFnProto.toString;
 const __ksStringProto = String.prototype;
 const __ksOrigStrSlice = __ksStringProto.slice;
+const __ksOrigString = String;
+const __ksOrigTypeError = TypeError;
+const __ksSymHasInstance = __ksSymbolCtor.hasInstance;
+const __ksOrigHasInstance = __ksFnProto[__ksSymHasInstance];
 const __ksV8FnPlanId = new WeakMap();
 const __ksV8FnPlanBySrc = __ksPrivMapNew();
 const __ksV8ProtoMethodHint = new __ksWeakMapCtor();
@@ -861,6 +865,8 @@ let __ksPureCtorHintKeyId = 0;
 let __ksPureCtorHintPlanId = 0;
 let __ksPureCtorProbeFirst = 0;
 let __ksV8PlanSeq = 0;
+const __ksV8PlanBrandById = [];
+__ksReflectSetProto(__ksV8PlanBrandById, null);
 function __ks_bridge_set_intrinsic_protos(protos) {
   __ksIntrinsicProtos = protos;
   if (protos !== null && typeof protos === "object") {
@@ -5648,6 +5654,273 @@ function __ksCheckV8MathImul() {
   const id = __ksReflectGopd(__ksOrigMath, "imul");
   return id !== undefined && __ksHasOwnFn(id, "value") && id.value === __ksMathImul ? 1 : 0;
 }
+function __ksCheckV8StringCtor() {
+  const sd = __ksReflectGopd(globalThis, "String");
+  return sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigString ? 1 : 0;
+}
+function __ksCheckV8TypeError() {
+  const td = __ksReflectGopd(globalThis, "TypeError");
+  return td !== undefined && __ksHasOwnFn(td, "value") && td.value === __ksOrigTypeError ? 1 : 0;
+}
+function __ksPlanIsWs(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+function __ksPlanIsIdentStart(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+function __ksPlanIsIdentContinue(code) {
+  return __ksPlanIsIdentStart(code) || (code >= 48 && code <= 57);
+}
+function __ksPlanSkipWs(src, pos, len) {
+  while (pos < len && __ksPlanIsWs(__ksStrCharCodeAt(src, pos))) pos += 1;
+  return pos;
+}
+function __ksPlanMatchSeq(src, pos, len, text) {
+  const n = text.length;
+  if (n === 0) return pos;
+  if (pos + n > len) return -1;
+  for (let i = 0; i < n; i++) {
+    if (__ksStrCharCodeAt(src, pos + i) !== __ksStrCharCodeAt(text, i)) return -1;
+  }
+  return pos + n;
+}
+function __ksPlanMatchToken(src, len, pos, token) {
+  pos = __ksPlanSkipWs(src, pos, len);
+  if (pos >= len) return -1;
+  const end = __ksPlanMatchSeq(src, pos, len, token);
+  if (end < 0) return -1;
+  if (__ksPlanIsIdentStart(__ksStrCharCodeAt(token, 0))) {
+    if (end < len && __ksPlanIsIdentContinue(__ksStrCharCodeAt(src, end))) return -1;
+  }
+  return end;
+}
+function __ksExtractBrandCall(src) {
+  if (typeof src !== "string" || src.length === 0) return null;
+  const len = src.length;
+  let pos = 0;
+  while (pos < len && __ksStrCharCodeAt(src, pos) !== 123) pos += 1;
+  if (pos + 6 > len) return null;
+  pos = __ksPlanSkipWs(src, pos + 1, len);
+  if (__ksPlanMatchSeq(src, pos, len, "this.") < 0) return null;
+  pos += 5;
+  if (pos >= len || !__ksPlanIsIdentStart(__ksStrCharCodeAt(src, pos))) return null;
+  const start = pos;
+  pos += 1;
+  while (pos < len && __ksPlanIsIdentContinue(__ksStrCharCodeAt(src, pos))) pos += 1;
+  const name = __ksDirectCall(__ksOrigStrSlice, src, start, pos);
+  pos = __ksPlanMatchToken(src, len, pos, "(");
+  if (pos < 0) return null;
+  pos = __ksPlanMatchToken(src, len, pos, ")");
+  if (pos < 0) return null;
+  pos = __ksPlanSkipWs(src, pos, len);
+  if (pos >= len || __ksStrCharCodeAt(src, pos) !== 59) return null;
+  return name;
+}
+function __ksParseBrandMethodSrc(src, brandName) {
+  if (typeof src !== "string" || typeof brandName !== "string" || brandName.length === 0) {
+    return null;
+  }
+  const len = src.length;
+  let pos = __ksPlanMatchToken(src, len, 0, brandName);
+  if (pos < 0) return null;
+  const headTokens = ["(", ")", "{", "if", "(", "!", "(", "this", "instanceof"];
+  for (let i = 0; i < headTokens.length; i++) {
+    pos = __ksPlanMatchToken(src, len, pos, headTokens[i]);
+    if (pos < 0) return null;
+  }
+  pos = __ksPlanSkipWs(src, pos, len);
+  if (pos >= len || !__ksPlanIsIdentStart(__ksStrCharCodeAt(src, pos))) return null;
+  const ctorStart = pos;
+  pos += 1;
+  while (pos < len && __ksPlanIsIdentContinue(__ksStrCharCodeAt(src, pos))) pos += 1;
+  const ctorName = __ksDirectCall(__ksOrigStrSlice, src, ctorStart, pos);
+  const tailTokens = [")", ")", "throw", "new", "TypeError", "("];
+  for (let i = 0; i < tailTokens.length; i++) {
+    pos = __ksPlanMatchToken(src, len, pos, tailTokens[i]);
+    if (pos < 0) return null;
+  }
+  pos = __ksPlanSkipWs(src, pos, len);
+  if (pos >= len) return null;
+  const quote = __ksStrCharCodeAt(src, pos);
+  if (quote !== 34 && quote !== 39) return null;
+  pos += 1;
+  let closed = false;
+  while (pos < len) {
+    const ch = __ksStrCharCodeAt(src, pos);
+    if (ch === 92) {
+      pos += 2;
+      if (pos > len) return null;
+      continue;
+    }
+    if (ch === 10 || ch === 13) return null;
+    pos += 1;
+    if (ch === quote) {
+      closed = true;
+      break;
+    }
+  }
+  if (!closed) return null;
+  const closeTokens = [")", ";", "}"];
+  for (let i = 0; i < closeTokens.length; i++) {
+    pos = __ksPlanMatchToken(src, len, pos, closeTokens[i]);
+    if (pos < 0) return null;
+  }
+  pos = __ksPlanSkipWs(src, pos, len);
+  if (pos < len && __ksStrCharCodeAt(src, pos) === 59) pos += 1;
+  pos = __ksPlanSkipWs(src, pos, len);
+  return pos === len ? ctorName : null;
+}
+function __ksBrandSrcInClass(ctorSrc, brandSrc) {
+  const len = ctorSrc.length;
+  const blen = brandSrc.length;
+  if (blen === 0 || blen > len) return false;
+  const first = __ksStrCharCodeAt(brandSrc, 0);
+  let i = 0;
+  while (i < len) {
+    const c = __ksStrCharCodeAt(ctorSrc, i);
+    if (c === 47) {
+      const n = i + 1 < len ? __ksStrCharCodeAt(ctorSrc, i + 1) : 0;
+      if (n === 47) {
+        i += 2;
+        while (i < len) {
+          const ch = __ksStrCharCodeAt(ctorSrc, i);
+          if (ch === 10 || ch === 13) break;
+          i += 1;
+        }
+        continue;
+      }
+      if (n === 42) {
+        i += 2;
+        while (i + 1 < len) {
+          if (
+            __ksStrCharCodeAt(ctorSrc, i) === 42 &&
+            __ksStrCharCodeAt(ctorSrc, i + 1) === 47
+          ) {
+            i += 2;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+    }
+    if (c === 39 || c === 34 || c === 96) {
+      i += 1;
+      while (i < len) {
+        const ch = __ksStrCharCodeAt(ctorSrc, i);
+        if (ch === 92) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (ch === c) break;
+      }
+      continue;
+    }
+    if (c === first && i + blen <= len) {
+      let match = true;
+      for (let j = 1; j < blen; j++) {
+        if (__ksStrCharCodeAt(ctorSrc, i + j) !== __ksStrCharCodeAt(brandSrc, j)) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return true;
+    }
+    i += 1;
+  }
+  return false;
+}
+function __ksCtorSrcMatchesBrand(ctorSrc, ctorName, brandSrc) {
+  const len = ctorSrc.length;
+  const head = __ksPlanMatchSeq(ctorSrc, 0, len, "class ");
+  if (head < 0) return false;
+  const end = __ksPlanMatchSeq(ctorSrc, head, len, ctorName);
+  if (end < 0 || end >= len) return false;
+  const next = __ksStrCharCodeAt(ctorSrc, end);
+  let ok = __ksPlanIsWs(next) || next === 123;
+  if (!ok && __ksPlanMatchSeq(ctorSrc, end, len, "extends") >= 0) {
+    const after = end + 7;
+    ok = after >= len || !__ksPlanIsIdentContinue(__ksStrCharCodeAt(ctorSrc, after));
+  }
+  if (!ok) return false;
+  return __ksBrandSrcInClass(ctorSrc, brandSrc);
+}
+function __ksCheckProtoBrand(obj, ownerProto, brandName) {
+  if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return 0;
+  if (ownerProto === null || ownerProto === undefined) return 0;
+  if (__ksIsProxy(obj) || __ksIsProxy(ownerProto)) return 0;
+  if (__ksReflectGetProto(obj) !== ownerProto) return 0;
+  if (typeof brandName !== "string" || brandName.length === 0) return 0;
+  if (__ksReflectGopd(obj, brandName) !== undefined) return 0;
+  const bd = __ksReflectGopd(ownerProto, brandName);
+  if (bd === undefined || !__ksHasOwnFn(bd, "value") || typeof bd.value !== "function") return 0;
+  if (__ksIsProxy(bd.value) || __ksReflectGetProto(bd.value) !== __ksFnProto) return 0;
+  const cd = __ksReflectGopd(ownerProto, "constructor");
+  if (cd === undefined || !__ksHasOwnFn(cd, "value") || typeof cd.value !== "function") return 0;
+  if (__ksIsProxy(cd.value) || __ksReflectGetProto(cd.value) !== __ksFnProto) return 0;
+  const ctor = cd.value;
+  if (__ksReflectGopd(ctor, __ksSymHasInstance) !== undefined) return 0;
+  const hid = __ksReflectGopd(__ksFnProto, __ksSymHasInstance);
+  if (hid === undefined || !__ksHasOwnFn(hid, "value") || hid.value !== __ksOrigHasInstance) {
+    return 0;
+  }
+  const pd = __ksReflectGopd(ctor, "prototype");
+  if (
+    pd === undefined ||
+    !__ksHasOwnFn(pd, "value") ||
+    pd.value !== ownerProto ||
+    pd.writable !== false ||
+    pd.configurable !== false
+  ) {
+    return 0;
+  }
+  if (__ksCheckV8TypeError() !== 1) return 0;
+  let brandSrc;
+  let ctorSrc;
+  try {
+    brandSrc = __ksDirectCall(__ksFnToString, bd.value);
+    ctorSrc = __ksDirectCall(__ksFnToString, ctor);
+  } catch (e) {
+    return 0;
+  }
+  const ctorName = __ksParseBrandMethodSrc(brandSrc, brandName);
+  if (ctorName === null) return 0;
+  if (!__ksCtorSrcMatchesBrand(ctorSrc, ctorName, brandSrc)) return 0;
+  return 1;
+}
+function __ksRefreshV8PlanIntrinsicBits(pb, brandOk) {
+  if (pb < 0) return;
+  const mem = getUint32ArrayMemory0();
+  if (pb + 173 >= mem.length) return;
+  const sd = __ksReflectGopd(__ksStringProto, "slice");
+  const sliceOk =
+    sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+  const bits =
+    sliceOk |
+    (__ksCheckV8StringCtor() << 1) |
+    (__ksCheckV8TypeError() << 2) |
+    ((brandOk ? 1 : 0) << 3);
+  mem[pb + 172] = bits >>> 0;
+}
+function __ksSetV8PlanFlagBit(pb, bit, value) {
+  const mem = getUint32ArrayMemory0();
+  if (pb < 0 || pb + 172 >= mem.length) return;
+  const mask = 1 << bit;
+  const old = mem[pb + 172] >>> 0;
+  mem[pb + 172] = (value ? old | mask : old & ~mask) >>> 0;
+}
+function __ksV8PlanBrandOk(planId, obj, cur, firstProto) {
+  const brandName = __ksV8PlanBrandById[planId];
+  if (brandName === null || brandName === undefined) return 2;
+  if (firstProto === undefined || cur !== firstProto) return 0;
+  return __ksCheckProtoBrand(obj, cur, brandName) === 1 ? 1 : 0;
+}
 function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   slot = slot >>> 0;
   keyId = keyId >>> 0;
@@ -5692,16 +5965,19 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   if (pb >= 0) {
     const mem = getUint32ArrayMemory0();
     if (pb + 173 < mem.length) {
-      const sd = __ksReflectGopd(__ksStringProto, "slice");
-      const ok =
-        sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
-      mem[pb + 172] = ok;
+      __ksRefreshV8PlanIntrinsicBits(pb, 0);
       mem[pb + 173] = __ksCheckV8MathImul();
     }
   }
   const cached = __ksDirectCall(__ksWmGet, __ksV8FnPlanId, fn);
   if (cached !== undefined) {
-    if (hop1 && cached > 0) {
+    const brand = cached > 0 ? __ksV8PlanBrandOk(cached, obj, cur, firstProto) : 2;
+    if (brand === 0) {
+      __ksRefreshV8PlanIntrinsicBits(pb, 0);
+      return 0;
+    }
+    if (pb >= 0) __ksRefreshV8PlanIntrinsicBits(pb, brand === 1 ? 1 : 0);
+    if (hop1 && brand !== 1 && cached > 0) {
       __ksPureCtorEpoch = 0;
       __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, {
         keyId,
@@ -5727,14 +6003,31 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   }
   const bySrc = __ksV8FnPlanBySrc.get(src);
   if (bySrc !== undefined) {
+    const brand = bySrc > 0 ? __ksV8PlanBrandOk(bySrc, obj, cur, firstProto) : 2;
+    if (brand === 0) {
+      __ksRefreshV8PlanIntrinsicBits(pb, 0);
+      return 0;
+    }
+    if (pb >= 0) __ksRefreshV8PlanIntrinsicBits(pb, brand === 1 ? 1 : 0);
     __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, bySrc);
-    if (hop1 && bySrc > 0) {
+    if (hop1 && brand !== 1 && bySrc > 0) {
       __ksPureCtorEpoch = 0;
       __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, { keyId, planId: bySrc });
     }
     return bySrc;
   }
   if (__ksV8PlanSeq >= 255) return 0;
+  const brandName = __ksExtractBrandCall(src);
+  if (brandName !== null) {
+    if (firstProto === undefined || cur !== firstProto) {
+      __ksRefreshV8PlanIntrinsicBits(pb, 0);
+      return 0;
+    }
+    if (__ksCheckProtoBrand(obj, cur, brandName) !== 1) {
+      __ksRefreshV8PlanIntrinsicBits(pb, 0);
+      return 0;
+    }
+  }
   let flag = __ksEncodeAscii(src, 0);
   if (flag === 0) {
     if (!__ksRefreshStrBuf() || __ksStrBufU16 === null) return 0;
@@ -5745,9 +6038,11 @@ function __ks_v8_probe_fn_plan(slot, keyId, mode) {
   const metaIdx = __ksRetMetaIdx < 0 ? __ksMetaIdx() : __ksRetMetaIdx;
   getUint32ArrayMemory0()[metaIdx + 4] = flag >>> 0;
   const id = ++__ksV8PlanSeq;
+  __ksV8PlanBrandById[id] = brandName;
+  if (pb >= 0) __ksRefreshV8PlanIntrinsicBits(pb, brandName !== null ? 1 : 0);
   __ksDirectCall(__ksWmSet, __ksV8FnPlanId, fn, id);
   __ksV8FnPlanBySrc.set(src, id);
-  if (hop1) {
+  if (hop1 && brandName === null) {
     __ksPureCtorEpoch = 0;
     __ksDirectCall(__ksWmSet, __ksV8ProtoMethodHint, cur, { keyId, planId: id });
   }
@@ -5762,16 +6057,25 @@ function __ks_v8_revalidate_slot(slot) {
   const rawBind = mem[pb] >>> 0;
   const needSlice = (rawBind & 0x100) !== 0;
   const needMathImul = (rawBind & 0x200) !== 0;
+  const needStringCtor = (rawBind & 0x400) !== 0;
+  const needBrand = (rawBind & 0x800) !== 0;
   const bindCount = rawBind & 0xff;
   const propCount = mem[pb + 1] >>> 0;
-  if (bindCount < 2 || bindCount > 4 || propCount > 2) return 0;
+  if (bindCount < 2 || bindCount > 8 || propCount > 4) return 0;
   if (needSlice) {
     const sd = __ksReflectGopd(__ksStringProto, "slice");
-    mem[pb + 172] =
+    const sliceOk =
       sd !== undefined && __ksHasOwnFn(sd, "value") && sd.value === __ksOrigStrSlice ? 1 : 0;
+    __ksSetV8PlanFlagBit(pb, 0, sliceOk);
   }
   if (needMathImul) {
     mem[pb + 173] = __ksCheckV8MathImul();
+  }
+  if (needStringCtor) {
+    __ksSetV8PlanFlagBit(pb, 1, __ksCheckV8StringCtor());
+  }
+  if (!needBrand) {
+    __ksSetV8PlanFlagBit(pb, 3, 0);
   }
   const obj = __ksV8Mirror[slot];
   if (
@@ -5783,6 +6087,20 @@ function __ks_v8_revalidate_slot(slot) {
   }
   if (__ksIsProxy(obj)) return 0;
   let proto = __ksReflectGetProto(obj);
+  if (needBrand) {
+    const typeOk = __ksCheckV8TypeError();
+    __ksSetV8PlanFlagBit(pb, 2, typeOk);
+    const brandKeyId = mem[pb + 46] >>> 0;
+    const brandName = __ksBoaKeys[brandKeyId];
+    const brandOk =
+      typeOk === 1 &&
+      brandName !== undefined &&
+      __ksCheckProtoBrand(obj, proto, brandName) === 1
+        ? 1
+        : 0;
+    __ksSetV8PlanFlagBit(pb, 3, brandOk);
+    if (brandOk === 0) return 0;
+  }
   if (proto !== null) {
     if (proto === __ksObjectProto) {
       if (__ksChainUnsafe.has(__ksObjectProto)) return 0;
@@ -5838,7 +6156,7 @@ function __ks_v8_revalidate_slot(slot) {
     if (cached === planId) mask |= 1 << i;
   }
   for (let j = 0; j < propCount; j++) {
-    const keyId = mem[pb + 14 + j] >>> 0;
+    const keyId = mem[pb + 26 + j] >>> 0;
     const key = __ksBoaKeys[keyId];
     if (key === undefined) continue;
     const d = __ksReflectGopd(obj, key);
@@ -5856,7 +6174,7 @@ function __ks_v8_revalidate_slot(slot) {
       (d.writable === true ? 1 : 0) |
       (d.enumerable === true ? 2 : 0) |
       (d.configurable === true ? 4 : 0);
-    const out = pb + 16 + j * 4;
+    const out = pb + 30 + j * 4;
     mem[out] = ((flags << 8) | tag) >>> 0;
     if (tag === 4) {
       mem[out + 1] = __ksF64Words[0] >>> 0;
@@ -5865,7 +6183,8 @@ function __ks_v8_revalidate_slot(slot) {
       mem[out + 1] = 0;
       mem[out + 2] = 0;
     }
-    mask |= 1 << (4 + j);
+    mem[out + 3] = 0;
+    mask |= 1 << (8 + j);
   }
   return mask >>> 0;
 }
