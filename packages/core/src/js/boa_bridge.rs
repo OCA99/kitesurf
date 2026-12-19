@@ -25,6 +25,7 @@ use boa_engine::{
     property::{PropertyDescriptor, PropertyKey},
     string::{JsStr, JsStrVariant, Latin1JsStringBuilder, Utf16JsStringBuilder},
     value::JsVariant,
+    vm::small_scalar::SmallCallOutcome,
     Context, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
 };
 
@@ -3871,6 +3872,14 @@ fn get_boa(handle: u64) -> Option<JsObject> {
         cc_touch_pin(handle);
     }
     BOA.with(|t| t.borrow().get(handle))
+}
+
+#[inline]
+fn with_boa_ref<R>(handle: u64, f: impl FnOnce(&JsObject) -> R) -> Option<R> {
+    if HAS_WEAK_BOA.with(Cell::get) {
+        cc_touch_pin(handle);
+    }
+    BOA.with(|t| t.borrow().get_ref(handle).map(f))
 }
 
 // Phase A/B identity interning. A boa->V8 proxy/trampoline answers this
@@ -11645,6 +11654,22 @@ fn apply_small_plan_mutation(
     }
 }
 
+#[inline]
+fn finish_small_plan_hit(
+    value: BoaValue,
+    mutated: bool,
+    scoped: bool,
+    keys: &[Option<JsString>; 2],
+    ctx: &mut Context,
+) -> f64 {
+    apply_small_plan_mutation(mutated, scoped, keys, ctx);
+    match value.variant() {
+        JsVariant::Integer32(i) => f64::from(i),
+        JsVariant::Float64(r) if !r.is_nan() => r,
+        _ => finish_scalar_call(Ok(value), ctx),
+    }
+}
+
 // Pure small-plan calls keep V8->Boa leases alive; scoped writes drop only the touched keys.
 #[inline(never)]
 fn finish_scalar_boa_call(
@@ -11657,19 +11682,120 @@ fn finish_scalar_boa_call(
     if let Some((value, mutated, scoped)) =
         jsfn.ks_try_call_small_scalar_plan_purity(this, args, ctx, &mut mutation_keys)
     {
-        apply_small_plan_mutation(mutated, scoped, &mutation_keys, ctx);
-        match value.variant() {
-            JsVariant::Integer32(i) => return f64::from(i),
-            JsVariant::Float64(r) if !r.is_nan() => return r,
-            _ => {}
-        }
-        return finish_scalar_call(Ok(value), ctx);
+        return finish_small_plan_hit(value, mutated, scoped, &mutation_keys, ctx);
     }
     if is_boa_intrinsic_has_instance(jsfn, ctx) && has_instance_call_cannot_mutate(this, args) {
         return finish_scalar_call(jsfn.call_fast(this, args, ctx), ctx);
     }
     flush_pending_and_bump_epoch_chaperoned(ctx);
     finish_scalar_call(jsfn.call_fast(this, args, ctx), ctx)
+}
+
+enum BorrowedSmallPlan {
+    Hit {
+        value: BoaValue,
+        mutated: bool,
+        scoped: bool,
+    },
+    ThisMiss,
+    PlanMiss,
+}
+
+#[inline]
+fn borrowed_small_plan(
+    jsfn: &JsObject,
+    args: &[BoaValue],
+    ctx: &mut Context,
+    keys: &mut [Option<JsString>; 2],
+) -> BorrowedSmallPlan {
+    match jsfn.ks_try_call_small_scalar_plan_lazy_this(args, ctx, |_| None, keys) {
+        SmallCallOutcome::Hit {
+            value,
+            mutated,
+            scoped,
+        } => BorrowedSmallPlan::Hit {
+            value,
+            mutated,
+            scoped,
+        },
+        SmallCallOutcome::ThisMiss => BorrowedSmallPlan::ThisMiss,
+        SmallCallOutcome::PlanMiss => BorrowedSmallPlan::PlanMiss,
+    }
+}
+
+#[inline]
+fn small_scalar_callable(handle: u64) -> bool {
+    with_boa_ref(handle, |jsfn| jsfn.is_callable()).unwrap_or(false)
+}
+
+// Runs the small plan under a shared `BOA` borrow, dropping it before mutation or fallback.
+#[inline(never)]
+fn finish_bridge_scalar_plan(
+    fn_handle: u64,
+    args: &[BoaValue],
+    resolve_this: impl FnOnce(&mut Context) -> Option<BoaValue>,
+    ctx: &mut Context,
+) -> f64 {
+    let mut keys: [Option<JsString>; 2] = [None, None];
+    let mut miss_jsfn: Option<JsObject> = None;
+    let first = with_boa_ref(fn_handle, |jsfn| {
+        match borrowed_small_plan(jsfn, args, ctx, &mut keys) {
+            BorrowedSmallPlan::Hit {
+                value,
+                mutated,
+                scoped,
+            } => BorrowedSmallPlan::Hit {
+                value,
+                mutated,
+                scoped,
+            },
+            BorrowedSmallPlan::ThisMiss => BorrowedSmallPlan::ThisMiss,
+            BorrowedSmallPlan::PlanMiss => {
+                miss_jsfn = Some(jsfn.clone());
+                BorrowedSmallPlan::PlanMiss
+            }
+        }
+    });
+    match first {
+        Some(BorrowedSmallPlan::Hit {
+            value,
+            mutated,
+            scoped,
+        }) => finish_small_plan_hit(value, mutated, scoped, &keys, ctx),
+        Some(BorrowedSmallPlan::PlanMiss) => {
+            let Some(this) = resolve_this(ctx) else {
+                return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            };
+            let Some(jsfn) = miss_jsfn else {
+                return finish_tramp_undefined();
+            };
+            finish_scalar_boa_call(&jsfn, &this, args, ctx)
+        }
+        Some(BorrowedSmallPlan::ThisMiss) => {
+            let Some(this) = resolve_this(ctx) else {
+                return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
+            };
+            let mut hit: Option<(BoaValue, bool, bool)> = None;
+            let mut miss_jsfn2: Option<JsObject> = None;
+            let _ = with_boa_ref(fn_handle, |jsfn| {
+                if let Some((value, mutated, scoped)) =
+                    jsfn.ks_try_call_small_scalar_plan_purity(&this, args, ctx, &mut keys)
+                {
+                    hit = Some((value, mutated, scoped));
+                } else {
+                    miss_jsfn2 = Some(jsfn.clone());
+                }
+            });
+            if let Some((value, mutated, scoped)) = hit {
+                return finish_small_plan_hit(value, mutated, scoped, &keys, ctx);
+            }
+            let Some(jsfn) = miss_jsfn2 else {
+                return finish_tramp_undefined();
+            };
+            finish_scalar_boa_call(&jsfn, &this, args, ctx)
+        }
+        None => finish_tramp_undefined(),
+    }
 }
 
 fn v8_to_boa_tagged_inner(tag: u32, num: f64, v: JsValue, ctx: &mut Context) -> BoaValue {
@@ -11850,14 +11976,17 @@ fn method_receiver_scalar(
 pub(crate) fn bridge_call_s0(handle: f64, this_tag: u32, this_num: f64) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
+        let fn_handle = handle as u64;
+        if !small_scalar_callable(fn_handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this_boa) = v8_to_boa_scalar_arg(this_tag, this_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
-        finish_scalar_boa_call(&jsfn, &this_boa, &[], ctx)
+        finish_bridge_scalar_plan(
+            fn_handle,
+            &[],
+            |ctx| v8_to_boa_scalar_arg(this_tag, this_num, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -11866,17 +11995,20 @@ pub(crate) fn bridge_call_s0(handle: f64, this_tag: u32, this_num: f64) -> f64 {
 pub(crate) fn bridge_call_s1(handle: f64, tags: u32, this_num: f64, a0_num: f64) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
+        let fn_handle = handle as u64;
+        if !small_scalar_callable(fn_handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this_boa) = v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this_boa, &[b0], ctx)
+        finish_bridge_scalar_plan(
+            fn_handle,
+            &[b0],
+            |ctx| v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -11891,20 +12023,23 @@ pub(crate) fn bridge_call_s2(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
+        let fn_handle = handle as u64;
+        if !small_scalar_callable(fn_handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this_boa) = v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this_boa, &[b0, b1], ctx)
+        finish_bridge_scalar_plan(
+            fn_handle,
+            &[b0, b1],
+            |ctx| v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -11920,13 +12055,11 @@ pub(crate) fn bridge_call_s3(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
+        let fn_handle = handle as u64;
+        if !small_scalar_callable(fn_handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this_boa) = v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
@@ -11936,7 +12069,12 @@ pub(crate) fn bridge_call_s3(
         let Some(b2) = v8_to_boa_scalar_arg((tags >> 12) & 0xf, a2_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this_boa, &[b0, b1, b2], ctx)
+        finish_bridge_scalar_plan(
+            fn_handle,
+            &[b0, b1, b2],
+            |ctx| v8_to_boa_scalar_arg(tags & 0xf, this_num, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -11949,13 +12087,11 @@ fn bridge_call_many_scalar<const N: usize>(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(handle as u64).filter(|o| o.is_callable()) else {
+        let fn_handle = handle as u64;
+        if !small_scalar_callable(fn_handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this) = v8_to_boa_scalar_arg(tags & 15, this_num, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let mut args = [const { BoaValue::undefined() }; N];
         for i in 0..N {
             let Some(value) = v8_to_boa_scalar_arg((tags >> (4 * (i + 1))) & 15, nums[i], ctx)
@@ -11964,7 +12100,12 @@ fn bridge_call_many_scalar<const N: usize>(
             };
             args[i] = value;
         }
-        finish_scalar_boa_call(&jsfn, &this, &args, ctx)
+        finish_bridge_scalar_plan(
+            fn_handle,
+            &args,
+            |ctx| v8_to_boa_scalar_arg(tags & 15, this_num, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -12214,14 +12355,17 @@ pub(crate) fn bridge_method_s0(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(fn_handle as u64).filter(|o| o.is_callable()) else {
+        let handle = fn_handle as u64;
+        if !small_scalar_callable(handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this) = method_receiver_scalar(this_tag, this_num, recv_handle as u64, ctx) else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
-        finish_scalar_boa_call(&jsfn, &this, &[], ctx)
+        finish_bridge_scalar_plan(
+            handle,
+            &[],
+            |ctx| method_receiver_scalar(this_tag, this_num, recv_handle as u64, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -12236,18 +12380,20 @@ pub(crate) fn bridge_method_s1(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(fn_handle as u64).filter(|o| o.is_callable()) else {
+        let handle = fn_handle as u64;
+        if !small_scalar_callable(handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this) = method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx)
-        else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this, &[b0], ctx)
+        finish_bridge_scalar_plan(
+            handle,
+            &[b0],
+            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -12263,21 +12409,23 @@ pub(crate) fn bridge_method_s2(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(fn_handle as u64).filter(|o| o.is_callable()) else {
+        let handle = fn_handle as u64;
+        if !small_scalar_callable(handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this) = method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx)
-        else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
         let Some(b1) = v8_to_boa_scalar_arg((tags >> 8) & 0xf, a1_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this, &[b0, b1], ctx)
+        finish_bridge_scalar_plan(
+            handle,
+            &[b0, b1],
+            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
@@ -12294,14 +12442,11 @@ pub(crate) fn bridge_method_s3(
 ) -> f64 {
     with_context_keep_lease(|ctx| {
         heal_at_entry(ctx);
-        let Some(jsfn) = get_boa(fn_handle as u64).filter(|o| o.is_callable()) else {
+        let handle = fn_handle as u64;
+        if !small_scalar_callable(handle) {
             return finish_tramp_undefined();
-        };
+        }
         maybe_drain_v8_releases();
-        let Some(this) = method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx)
-        else {
-            return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
-        };
         let Some(b0) = v8_to_boa_scalar_arg((tags >> 4) & 0xf, a0_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
@@ -12311,7 +12456,12 @@ pub(crate) fn bridge_method_s3(
         let Some(b2) = v8_to_boa_scalar_arg((tags >> 12) & 0xf, a2_num, ctx) else {
             return store_v8_ret_meta(V8_RET_SCALAR_MISS, 0);
         };
-        finish_scalar_boa_call(&jsfn, &this, &[b0, b1, b2], ctx)
+        finish_bridge_scalar_plan(
+            handle,
+            &[b0, b1, b2],
+            |ctx| method_receiver_scalar(tags & 0xf, this_num, recv_handle as u64, ctx),
+            ctx,
+        )
     })
     .unwrap_or_else(finish_tramp_undefined)
 }
