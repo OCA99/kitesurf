@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+import { targetIdForSession } from "./connect";
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
@@ -199,3 +200,48 @@ test("canvas accepts line height separators from computed fonts", async ({ page 
     "10px sans-serif",
   ]);
 });
+
+test("repeated image snapshots release their temporary canvas pixels", async ({ page }) => {
+  await setContent(page, HTML);
+  await page.evaluate(async () => {
+    const source = document.createElement("canvas");
+    source.width = source.height = 512;
+    const context = source.getContext("2d");
+    if (!context) throw new Error("source context is missing");
+    context.fillStyle = "#ff0000";
+    context.fillRect(0, 0, 512, 512);
+    const image = document.createElement("img");
+    document.body.appendChild(image);
+    image.src = source.toDataURL();
+    await image.decode();
+    (await createImageBitmap(image)).close();
+  });
+  const session = await page.createCDPSession();
+  try {
+    const targetId = await targetIdForSession(session);
+    const liveBytes = async () => {
+      const stats = await session.send("Kitesurf.getMemoryStats", { targetId });
+      const bytes = stats.bridge?.swapAlloc?.liveBytes;
+      if (typeof bytes !== "number") throw new Error("missing allocator statistics");
+      return bytes;
+    };
+    const before = await liveBytes();
+    const pixel = await page.evaluate(async () => {
+      const image = document.querySelector("img");
+      const context = document.querySelector("canvas")?.getContext("2d");
+      if (!image || !context) throw new Error("missing image or context");
+      for (let i = 0; i < 12; i++) {
+        const bitmap = await createImageBitmap(image, { resizeWidth: 8, resizeHeight: 8 });
+        context.drawImage(bitmap, 0, 0);
+        context.getImageData(0, 0, 1, 1);
+        bitmap.close();
+      }
+      return Array.from(context.getImageData(0, 0, 1, 1).data);
+    });
+    expect(pixel).toEqual([255, 0, 0, 255]);
+    // Each source-sized surface is 1 MiB. Allow space for wrappers and drawing commands.
+    expect((await liveBytes()) - before).toBeLessThan(4 * 1024 * 1024);
+  } finally {
+    await session.detach();
+  }
+}, 120_000);

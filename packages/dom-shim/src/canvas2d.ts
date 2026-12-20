@@ -3462,10 +3462,15 @@ function pixelsFromImage(image: ImageElementLike): BitmapPixels {
   if (!temp || !isRecord(temp.ctx)) {
     throw domExc("cannot allocate image pixels", "InvalidStateError");
   }
-  const draw = Reflect.get(temp.ctx, "drawImage");
-  if (typeof draw !== "function") throw domExc("cannot draw image", "InvalidStateError");
-  Reflect.apply(draw, temp.ctx, [image, 0, 0]);
-  return readCanvasPixels(temp.ctx, width, height);
+  try {
+    const draw = Reflect.get(temp.ctx, "drawImage");
+    if (typeof draw !== "function") throw domExc("cannot draw image", "InvalidStateError");
+    Reflect.apply(draw, temp.ctx, [image, 0, 0]);
+    return readCanvasPixels(temp.ctx, width, height);
+  } finally {
+    // getImageData owns a copy. Release the full-size surface before resizing the bitmap.
+    dom.clearCanvasPixels(temp.canvas._id);
+  }
 }
 
 function base64FromBytes(bytes: Uint8Array): string {
