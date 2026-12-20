@@ -4,7 +4,7 @@
 
 // An embedder of the dist this module is loaded beside, with a fixture command extension that
 // opens and loads a tab through ctx.dispatch, as a client of the asking connection would.
-import { KitesurfEngine } from "./index.js";
+import { KitesurfEngine, loadPageApplication } from "./index.js";
 
 export * from "./index.js";
 
@@ -34,6 +34,42 @@ async function extension(ctx, req) {
 }
 
 export default class CommandExtensionEngine extends KitesurfEngine {
+  /** Open a real page in a single RPC and hand its DOM capability to the caller.
+   *  @returns {Promise<object>} */
+  async openApplication() {
+    const entry = loadPageApplication(this.env, this.ctx, {
+      origin: "https://app.example",
+      egress: this.ctx.exports.DeniedOutbound({}),
+      modules: {
+        "program.js": `export default function append(text) {
+          document.body.appendChild(document.createTextNode(text));
+          return document.body.textContent;
+        }`,
+      },
+      entryModule: `
+        import { RpcTarget } from "cloudflare:workers";
+        import { PageScript } from "./page.js";
+        import append from "./program.js";
+        export class PageApplication extends PageScript {
+          async open() {
+            const session = this.openSession();
+            await this.navigate("<!doctype html><body></body>", "https://app.example/");
+            const host = this;
+            return new class extends RpcTarget {
+              async append(text) {
+                const value = append(text);
+                const stats = await host.queryDom("getMemoryStats", {});
+                return { value, blocks: stats.bridge.boaCode.blocksRun };
+              }
+              [Symbol.dispose]() { session[Symbol.dispose](); }
+            }();
+          }
+        }
+      `,
+    });
+    return entry.open();
+  }
+
   /** The engine's own host, with the fixture extension as its command extension.
    *  @returns {object} */
   host() {

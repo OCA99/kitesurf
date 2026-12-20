@@ -36,6 +36,8 @@ import type {
 } from "@kitesurf/jsrpc-types/shared";
 import {
   assetCacheRetainedBytes,
+  createSandboxOutboundOverride,
+  type SandboxOutboundExports,
   getCachedAssetBuffer,
   getCachedAssetByteLength,
   type OutboundProps,
@@ -50,6 +52,7 @@ import { localTraceParentProps } from "../tracing-local.ts";
 import { MAX_DOCUMENT_BYTES } from "../read-capped.ts";
 import { attributionTails, type AttributionTailExports } from "./attribution-tail.ts";
 import { makeWallClock, type HostClock } from "./host-clock.ts";
+import type { ExternalOutbound } from "./external-outbound.ts";
 import type { SandboxOutboundOverride } from "./outbound.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
 import { getUaFontProfile, type ParentScriptDescriptor } from "../wasm.ts";
@@ -377,8 +380,7 @@ interface GetOrCreatePageScriptOptions {
 // Conservative per-isolate module-map cap under outbound's 8 MiB asset cache budget.
 const MAX_INLINED_FONT_BYTES = 6 * 1024 * 1024;
 
-/** Loads one PageScript worker for the supplied target generation and returns its RPC adapter. */
-export function getOrCreatePageScript({
+function preparePageScript({
   env,
   ctx,
   key,
@@ -388,14 +390,11 @@ export function getOrCreatePageScript({
   attributionHeaders = {},
   mainLoaderId = "",
   extraHeaders = {},
-  initTimings,
   capOverrides,
   sandboxOutbound,
-  prefetchedStylesheets,
   pageIsolate,
-}: GetOrCreatePageScriptOptions): PageScriptStub {
+}: GetOrCreatePageScriptOptions) {
   const cx = ctx as CtxWithExports;
-  const wall = makeWallClock(env);
   const name = pageScriptCacheKey(key);
   const caps = pageIsolateCaps(env, capOverrides);
   // Authenticates the child's [ks-err] engine error channel (see engine-errors.ts
@@ -630,6 +629,73 @@ export const manifest = ${JSON.stringify(wasmBake ? wasmBake.manifest : {})};
     },
   };
   const props: PageScriptProps = { KS_TAIL_TOKEN: tailToken, KS_ISOLATE_STAMP: isolateStamp };
+  return { code, props, staticModuleNames, outboundProps, name, caps };
+}
+
+/** Load a trusted embedder's PageApplication entrypoint alongside PageScript without a CDP session.
+ * The entrypoint should open the document and return an RpcTarget from that same invocation.
+ * A later call to the entrypoint itself can start a different isolate.
+ */
+export function loadPageApplication<T extends Rpc.WorkerEntrypointBranded>(
+  env: Env,
+  ctx: SessionContext,
+  app: {
+    origin: string;
+    entryModule: string;
+    modules?: Record<string, string>;
+    egress: ExternalOutbound;
+    fontProfile?: FontProfile;
+  },
+): Fetcher<T> {
+  const origin = new URL(app.origin);
+  if (origin.protocol !== "https:" || origin.origin !== app.origin) {
+    throw new TypeError("Expected an HTTPS origin");
+  }
+  if (!app.egress) throw new TypeError("Expected an application egress policy");
+  for (const name of Object.keys(app.modules ?? {})) {
+    if (name === "application.js" || !name.endsWith(".js")) {
+      throw new TypeError("Expected a separate JavaScript module");
+    }
+  }
+  const connectionId = crypto.randomUUID();
+  const sandboxOutbound = createSandboxOutboundOverride(
+    (ctx as SessionContext & { exports: SandboxOutboundExports }).exports,
+    env,
+    undefined,
+    app.egress,
+  );
+  const { code, props } = preparePageScript({
+    env,
+    ctx,
+    key: { connectionId, targetId: connectionId, navigateGeneration: 1 },
+    pageOrigin: origin.origin,
+    startupInput: { url: origin.href, fontProfile: app.fontProfile },
+    initTimings: undefined,
+    capOverrides: undefined,
+    sandboxOutbound,
+    pageIsolate: {
+      hostClassName: "PageApplication",
+      modules: { "application.js": app.entryModule, ...app.modules },
+    },
+  });
+  return env.LOADER.load(code).getEntrypoint<T>("PageApplication", { props });
+}
+
+/** Loads one PageScript worker for the supplied target generation and returns its RPC adapter. */
+export function getOrCreatePageScript(options: GetOrCreatePageScriptOptions): PageScriptStub {
+  const {
+    ctx,
+    env,
+    initTimings,
+    sandboxOutbound,
+    prefetchedStylesheets,
+    attributionHeaders = {},
+  } = options;
+  const { code, props, staticModuleNames, outboundProps, name, caps } = preparePageScript(options);
+  const cx = ctx as CtxWithExports;
+  const isolateStamp = props.KS_ISOLATE_STAMP;
+  const modules = code.modules;
+  const wall = makeWallClock(env);
   const host = cx.exports.PageIsolateHost;
   let entrypoint: RpcSessionEntrypoint;
   if (host) {

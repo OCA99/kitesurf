@@ -11,7 +11,13 @@ declare global {
       ENGINE_NO_INSPECTOR: FetchBinding;
       ENGINE_SAME_ORIGIN_INSPECTOR: FetchBinding;
       ENGINE_NATIVE_EVAL: FetchBinding;
-      ENGINE_COMMAND_EXTENSION: FetchBinding;
+      ENGINE_COMMAND_EXTENSION: FetchBinding & {
+        openApplication(): Promise<
+          Disposable & {
+            append(text: string): Promise<{ value: string; blocks: number }>;
+          }
+        >;
+      };
       OTLP_CAPTURE: FetchBinding;
       CORE_WASM: FetchBinding;
       SCENE_HOST_WASM: FetchBinding;

@@ -25,6 +25,7 @@ export { DeniedOutbound } from "./eval/denied-outbound.ts";
 export { SpanSink } from "./eval/span-sink.ts";
 export { PageScriptTail } from "./eval/page-script-tail.ts";
 export { PageIsolateHost } from "./eval/page-isolate-host.ts";
+export { loadPageApplication } from "./eval/page-script.ts";
 
 // `Env` is generated from wrangler.jsonc; rerun type generation after changing bindings.
 

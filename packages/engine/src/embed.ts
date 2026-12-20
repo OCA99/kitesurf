@@ -6,6 +6,7 @@
 
 export {
   KitesurfEngine,
+  loadPageApplication,
   SandboxOutbound,
   PageScriptTail,
   // Wrapping Workers must re-export `PageIsolateHost` under this name so

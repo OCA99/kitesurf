@@ -92,3 +92,11 @@ test("an extension's tab is the client's: its events, its session and its page",
     ws.close();
   }
 });
+
+test("RPC applications retain their own DOM and run module code without Boa", async () => {
+  using first = await env.ENGINE_COMMAND_EXTENSION.openApplication();
+  using second = await env.ENGINE_COMMAND_EXTENSION.openApplication();
+  expect(await first.append("one")).toEqual({ value: "one", blocks: 0 });
+  expect(await second.append("other")).toEqual({ value: "other", blocks: 0 });
+  expect(await first.append(" two")).toEqual({ value: "one two", blocks: 0 });
+});
