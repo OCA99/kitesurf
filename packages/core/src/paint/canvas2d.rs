@@ -1381,7 +1381,9 @@ struct ImageCacheEntry {
     last_used: u64,
 }
 
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// The DOM already owns the decoded pixels. Keep up to 32 additional 256 x 256
+// RGBA pixmaps for repeated draws, or the current image if it alone is larger.
+const MAX_IMAGE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct CanvasRegistry {
