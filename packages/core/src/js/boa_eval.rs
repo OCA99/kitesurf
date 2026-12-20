@@ -839,9 +839,7 @@ fn build_raw_context(
     if let Some(loader) = loader {
         builder = builder.module_loader(loader);
     }
-    if let Some(rejections) = rejections {
-        builder = builder.host_hooks(rejections);
-    }
+    builder = builder.host_hooks(rejections.unwrap_or_default());
     builder.build_boxed()
 }
 

@@ -102,6 +102,19 @@ pub(crate) struct RejectionTracker {
 }
 
 impl HostHooks for RejectionTracker {
+    fn create_host_view(
+        &self,
+        kind: &'static str,
+        args: &[BoaValue],
+        context: &mut Context,
+    ) -> Option<boa_engine::JsResult<BoaValue>> {
+        super::boa_bridge::create_host_view(kind, args, context)
+    }
+
+    fn is_host_view(&self, obj: &JsObject) -> bool {
+        super::boa_bridge::is_host_view(obj)
+    }
+
     fn promise_rejection_tracker(
         &self,
         promise: &JsObject<Promise>,

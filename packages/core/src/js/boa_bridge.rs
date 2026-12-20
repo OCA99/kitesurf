@@ -1594,7 +1594,18 @@ fn boa_builtin_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
     }
 }
 
-const INTRINSIC_CTOR_NAMES: [&str; 24] = [
+const INTRINSIC_CTOR_NAMES: [&str; 35] = [
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Float32Array",
+    "Float64Array",
     "Object",
     "Array",
     "Function",
@@ -2003,7 +2014,7 @@ struct V8Intrinsics {
 }
 
 thread_local! {
-    // Read once per isolate: every function crossing used to do 24 global reads
+    // Read once per isolate: every function crossing used to do many global reads
     // through the window proxy, ~45% of a bridged `document.getElementById`.
     static V8_INTRINSICS: RefCell<Option<Rc<V8Intrinsics>>> = const { RefCell::new(None) };
 }
@@ -2102,6 +2113,59 @@ fn boa_array_iter_method_for(v: &JsValue, ctx: &mut Context) -> Option<JsObject>
     boa_array_iter_method(index, ctx)
 }
 
+// A native view keeps its original buffer. Map its constructor and prototype into this realm.
+fn typed_constructor<'a>(
+    name: &str,
+    ctx: &'a Context,
+) -> Option<&'a boa_engine::context::intrinsics::StandardConstructor> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Int8Array" => c.typed_int8_array(),
+        "Uint8Array" => c.typed_uint8_array(),
+        "Uint8ClampedArray" => c.typed_uint8clamped_array(),
+        "Int16Array" => c.typed_int16_array(),
+        "Uint16Array" => c.typed_uint16_array(),
+        "Int32Array" => c.typed_int32_array(),
+        "Uint32Array" => c.typed_uint32_array(),
+        "BigInt64Array" => c.typed_bigint64_array(),
+        "BigUint64Array" => c.typed_biguint64_array(),
+        "Float32Array" => c.typed_float32_array(),
+        "Float64Array" => c.typed_float64_array(),
+        _ => return None,
+    })
+}
+
+pub(crate) fn is_host_view(obj: &JsObject) -> bool {
+    bridged_v8_handle_slots(obj).is_some_and(|handle| js_sys::ArrayBuffer::is_view(&get_v8(handle)))
+}
+
+// Boa sees the host buffer as a proxy with no ArrayBuffer slots. Ask V8 for the view so
+// offsets, range errors, and later writes have the same behavior on both sides.
+#[inline(never)]
+pub(crate) fn create_host_view(
+    kind: &str,
+    args: &[BoaValue],
+    ctx: &mut Context,
+) -> Option<JsResult<BoaValue>> {
+    let obj = args.first()?.as_object()?;
+    let buffer = get_v8(bridged_v8_handle_slots(&obj)?);
+    if !with_v8(ctx, || buffer.is_instance_of::<js_sys::ArrayBuffer>()) {
+        return None;
+    }
+    let name = match kind {
+        "DataView" => "DataView".to_owned(),
+        _ => format!("{kind}Array"),
+    };
+    let ctor = v8_intrinsic(&name)?.dyn_into::<Function>().ok()?;
+    let params = Array::new();
+    params.push(&buffer);
+    for value in args.iter().skip(1).take(2) {
+        params.push(&boa_to_v8(value, ctx));
+    }
+    let result = with_v8(ctx, || Reflect::construct(&ctor, &params));
+    Some(trap_construct_finish(result, ctx))
+}
+
 #[inline(never)]
 fn boa_intrinsic_ctor_g1(name: &str, ctx: &Context) -> Option<JsObject> {
     let c = ctx.intrinsics().constructors();
@@ -2192,6 +2256,7 @@ fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
         return Some(o);
     }
     boa_intrinsic_ctor_g6(name, ctx)
+        .or_else(|| typed_constructor(name, ctx).map(|c| c.constructor()))
 }
 
 #[inline(never)]
@@ -2286,6 +2351,7 @@ fn boa_intrinsic_prototype(name: &str, ctx: &Context) -> Option<JsObject> {
         return Some(o);
     }
     boa_intrinsic_prototype_g6(name, ctx)
+        .or_else(|| typed_constructor(name, ctx).map(|c| c.prototype()))
 }
 
 thread_local! {
