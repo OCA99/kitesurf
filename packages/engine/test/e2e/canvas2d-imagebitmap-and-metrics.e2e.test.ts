@@ -176,3 +176,26 @@ test("createPattern accepts an SVG image element and returns null while undecoda
   expect(out.pattern).toBe(null);
   expect(out.divType).toBe("TypeError");
 }, 120_000);
+
+test("canvas accepts line height separators from computed fonts", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><p style="font:24px/32px sans-serif">text</p><script>
+    const ctx=document.createElement("canvas").getContext("2d")
+    const computed=getComputedStyle(document.querySelector("p")).font
+    window.result=[computed,"24px/ 32px sans-serif","24px /32px sans-serif","24px/32px sans-serif","24px / 1.5 sans-serif","24px / invalid sans-serif"].map(value=>{
+      ctx.font="10px sans-serif"
+      ctx.font=value
+      return ctx.font
+    })
+  </script>`,
+  );
+  expect(await page.evaluate(() => Reflect.get(window, "result"))).toEqual([
+    "24px sans-serif",
+    "24px sans-serif",
+    "24px sans-serif",
+    "24px sans-serif",
+    "24px sans-serif",
+    "10px sans-serif",
+  ]);
+});

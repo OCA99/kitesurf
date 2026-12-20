@@ -1208,19 +1208,6 @@ function parseLineHeight(text: string): string | null {
   return normalizeCssLength(s, false, true);
 }
 
-function parseFontSizeToken(
-  token: string,
-  getBasePx: () => number,
-  getLineHeightPx?: () => number,
-): string | null {
-  const slash = token.indexOf("/");
-  if (slash < 0) return parseFontSize(token, getBasePx, getLineHeightPx);
-  const size = parseFontSize(stringSlice(token, 0, slash), getBasePx, getLineHeightPx);
-  if (size === null) return null;
-  const lineHeight = stringSlice(token, slash + 1, token.length);
-  return lineHeight !== "" && parseLineHeight(lineHeight) !== null ? size : null;
-}
-
 function isCssWhitespaceCode(code: number): boolean {
   return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
 }
@@ -1248,7 +1235,7 @@ function nextFontToken(input: string, start: number): { token: string; end: numb
       i++;
       continue;
     }
-    if (isCssWhitespaceCode(code)) break;
+    if (isCssWhitespaceCode(code) || code === 47) break;
     i++;
   }
   return { token: stringSlice(input, begin, i), end: i };
@@ -1332,10 +1319,17 @@ function parseFontShorthand(
       pos = next.end;
       continue;
     }
-    const parsedSize = parseFontSizeToken(next.token, getBasePx, getLineHeightPx);
+    const parsedSize = parseFontSize(next.token, getBasePx, getLineHeightPx);
     if (parsedSize !== null) {
       size = parsedSize;
       familyStart = next.end;
+      // CSSOM inserts spaces around the slash. Canvas validates line height but omits it.
+      while (isCssWhitespaceCode(stringCharCodeAt(text, familyStart))) familyStart++;
+      if (text[familyStart] === "/") {
+        const height = nextFontToken(text, familyStart + 1);
+        if (!height?.token || parseLineHeight(height.token) === null) return null;
+        familyStart = height.end;
+      }
       break;
     }
     if (CSS_WIDE_KEYWORDS.indexOf(lower) >= 0) return null;
